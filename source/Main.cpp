@@ -804,30 +804,38 @@ public:
         float t30 = fireAnim ? clamp(fireAnim->m_fCurrentTime / 0.30f, 0.0f, 1.0f) : 1.0f;
         float t35 = fireAnim ? clamp(fireAnim->m_fCurrentTime / 0.35f, 0.0f, 1.0f) : 1.0f;
 
+        // Expected total (Root Z yaw + Spine X yaw) so standing IDLE_stance (+11.5 deg Spine) and strafes align identically.
         switch (weaponType) {
             case WEAPONTYPE_M4:
             case WEAPONTYPE_RUGER:
             case WEAPONTYPE_SHOTGUN:
+            case WEAPONTYPE_M60:
+                outYaw = DegToRad(77.0f + (25.8f - 77.0f) * t30);
+                return true;
             case WEAPONTYPE_UZI:
             case WEAPONTYPE_MP5:
-            case WEAPONTYPE_M60:
-                outYaw = DegToRad(65.5f + (24.0f - 65.5f) * t30);
+                outYaw = DegToRad(77.0f + (23.8f - 77.0f) * t30);
                 return true;
             case WEAPONTYPE_SPAS12_SHOTGUN:
             case WEAPONTYPE_STUBBY_SHOTGUN:
-                outYaw = DegToRad(65.5f + (37.1f - 65.5f) * t35);
+                outYaw = DegToRad(77.0f + (38.5f - 77.0f) * t35);
                 return true;
             case WEAPONTYPE_FLAMETHROWER:
             case WEAPONTYPE_MINIGUN:
-                outYaw = DegToRad(61.5f);
+                outYaw = DegToRad(62.5f);
                 return true;
             case WEAPONTYPE_PYTHON:
-                outYaw = DegToRad(69.1f + (89.8f - 69.1f) * t30);
+                outYaw = DegToRad(80.2f + (89.5f - 80.2f) * t30);
                 return true;
             case WEAPONTYPE_PISTOL:
             case WEAPONTYPE_TEC9:
             case WEAPONTYPE_SILENCED_INGRAM:
-                outYaw = DegToRad(65.5f);
+                outYaw = DegToRad(77.0f);
+                return true;
+            case WEAPONTYPE_ROCKETLAUNCHER:
+                if (!settings.thirdPersonRPG)
+                    return false;
+                outYaw = DegToRad(92.9f); // WALK_rocket Root (+80.5) + Spine (+12.4)
                 return true;
             default:
                 return false;
@@ -843,8 +851,8 @@ public:
             return;
 
         const eWeaponType weaponType = ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType;
-        float expectedRootYaw = 0.0f;
-        if (!GetWeaponExpectedRootYaw(ped, weaponType, expectedRootYaw))
+        float expectedTotalYaw = 0.0f;
+        if (!GetWeaponExpectedRootYaw(ped, weaponType, expectedTotalYaw))
             return;
 
         RwInt32 clumpOffset = *reinterpret_cast<RwInt32*>(0x978798);
@@ -853,12 +861,15 @@ public:
             return;
 
         AnimBlendFrameData* rootFrame = nullptr;
+        AnimBlendFrameData* spineFrame = nullptr;
         AnimBlendFrameData* spine1Frame = nullptr;
 
         for (int i = 0; i < clumpData->m_nNumFrames; ++i) {
             unsigned int boneId = clumpData->m_pFrames[i].m_nNodeId;
             if (boneId == 0)
                 rootFrame = &clumpData->m_pFrames[i];
+            else if (boneId == 2)
+                spineFrame = &clumpData->m_pFrames[i];
             else if (boneId == 3)
                 spine1Frame = &clumpData->m_pFrames[i];
         }
@@ -870,7 +881,13 @@ public:
         RtQuat* qSpine1 = reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(spine1Frame->m_pFrame) + 0x08);
 
         float currRootYaw = 2.0f * atan2f(qRoot.imag.z, qRoot.real);
-        float yawDelta = expectedRootYaw - currRootYaw;
+        float currSpineYaw = 0.0f;
+        if (spineFrame && spineFrame->m_pFrame) {
+            const RtQuat qSpine = *reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(spineFrame->m_pFrame) + 0x08);
+            currSpineYaw = 2.0f * atan2f(qSpine.imag.x, qSpine.real);
+        }
+
+        float yawDelta = expectedTotalYaw - (currRootYaw + currSpineYaw);
         while (yawDelta >= static_cast<float>(M_PI)) yawDelta -= 2.0f * static_cast<float>(M_PI);
         while (yawDelta < -static_cast<float>(M_PI)) yawDelta += 2.0f * static_cast<float>(M_PI);
         yawDelta = clamp(yawDelta, -DegToRad(95.0f), DegToRad(95.0f));
@@ -880,6 +897,37 @@ public:
             RtQuatRotate(qSpine1, &axisYaw, RadToDeg(yawDelta), rwCOMBINEPOSTCONCAT);
             lastSpineCompFrame = CTimer::m_FrameCounter;
             ped->UpdateRpHAnim();
+        }
+    }
+
+    static void UpdateThirdPersonRPGAimPose(CPlayerPed* playa, bool active) {
+        if (!playa || !playa->m_pRwClump)
+            return;
+
+        CAnimBlendAssociation* rpgAssoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, ANIM_MAN_IDLE_ARMED);
+        if (active) {
+            if (!rpgAssoc) {
+                rpgAssoc = CAnimManager::AddAnimation(playa->m_pRwClump, ANIM_GROUP_PLAYERROCKET, ANIM_PLAYERROCKET_WALK_ROCKET);
+                if (rpgAssoc) {
+                    rpgAssoc->m_nAnimId = ANIM_MAN_IDLE_ARMED; // Avoid clashing with SetRealMoveAnim IDs (0..4).
+                    rpgAssoc->m_fBlendAmount = 0.0f;
+                    rpgAssoc->m_fBlendDelta = 6.0f;
+                    rpgAssoc->m_fSpeed = 0.0f;
+                    rpgAssoc->m_fCurrentTime = 0.0f;
+                    StripLowerBodyNodes(playa, rpgAssoc);
+                }
+            }
+            else {
+                rpgAssoc->m_fBlendDelta = 6.0f;
+                rpgAssoc->m_fSpeed = 0.0f;
+                rpgAssoc->m_fCurrentTime = 0.0f;
+                rpgAssoc->m_nFlags &= ~ANIMATION_HASPARTIALBLEND;
+                StripLowerBodyNodes(playa, rpgAssoc);
+            }
+        }
+        else if (rpgAssoc) {
+            rpgAssoc->m_fBlendDelta = -8.0f;
+            rpgAssoc->m_nFlags |= ANIMATION_HASPARTIALBLEND;
         }
     }
 #endif
@@ -1713,6 +1761,9 @@ public:
 #endif
 
         if (IsType1stPerson(playa)) {
+#ifdef GTAVC
+            UpdateThirdPersonRPGAimPose(playa, false);
+#endif
             if (wasPointing) {
                 playa->ClearPointGunAt();
                 playa->ClearWeaponTarget();
@@ -1938,6 +1989,14 @@ public:
                 playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, rpgRecoilPitch, playa->m_PedIK.ms_torsoInfo);
             }
         }
+
+#ifdef GTAVC
+        bool wantStandingRPGAim = settings.thirdPersonRPG && isAiming &&
+            weaponType == WEAPONTYPE_ROCKETLAUNCHER && !playa->bIsDucking &&
+            playa->m_fMoveSpeed < 0.05f &&
+            pad->GetPedWalkLeftRight() == 0 && pad->GetPedWalkUpDown() == 0;
+        UpdateThirdPersonRPGAimPose(playa, wantStandingRPGAim);
+#endif
 
         if (playa->m_ePedState == PEDSTATE_ATTACK && IsAbleToAim(playa) && ((IsTypeTwoHanded(playa) && !IsTypeMelee(playa) && mode == MODE_FOLLOW_PED))) {
             RotatePlayer(playa, front, true);

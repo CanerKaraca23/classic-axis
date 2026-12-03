@@ -541,6 +541,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
     bool isPlane = false;
 #ifdef GTAVC
     const bool isTank = (car->m_nModelIndex == 162);
+    const bool isFireTruck = (car->m_nModelIndex == 137);
     isBike = (car->m_nVehicleClass == VEHICLE_BIKE);
     if (car->m_pHandlingData) {
         if (car->m_pHandlingData->uFlags & 0x20000)
@@ -550,6 +551,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
     }
 #else
     const bool isTank = (car->m_nModelIndex == 122);
+    const bool isFireTruck = (car->m_nModelIndex == 97);
     if (car->m_nModelIndex == 126) // Dodo
         isPlane = true;
 #endif
@@ -681,7 +683,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
                 carCamManualTimer = 0.0f;
         }
 
-        if (isTank && settings.tankTurretFollowCamera && pad->GetCarGunFired()) {
+        if ((isTank || isFireTruck) && settings.tankTurretFollowCamera && pad->GetCarGunFired()) {
             if (carCamManualTimer < 1500.0f)
                 carCamManualTimer = 1500.0f;
         }
@@ -739,11 +741,12 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         renderVerAngle = cam->m_fVerticalAngle;
     }
 
-    // Rotate Rhino tank turret smoothly 360 deg toward the free camera (never during Look Left/Right/Behind).
-    if (isTank && settings.tankTurretFollowCamera && !pad->DisablePlayerControls) {
+    // Rotate Rhino tank turret & Fire Truck water cannon smoothly toward the free camera (never during Look Left/Right/Behind).
+    if ((isTank || isFireTruck) && settings.tankTurretFollowCamera && !pad->DisablePlayerControls) {
         bool manualTurret = usingController
-            ? (pad->NewState.DPadLeft != 0 || pad->NewState.DPadRight != 0)
-            : (pad->GetCarGunLeftRight() != 0);
+            ? (pad->NewState.DPadLeft != 0 || pad->NewState.DPadRight != 0 ||
+               (isFireTruck && (pad->NewState.DPadUp != 0 || pad->NewState.DPadDown != 0)))
+            : (pad->GetCarGunLeftRight() != 0 || (isFireTruck && pad->GetCarGunUpDown() != 0));
         if (manualTurret) {
             tankManualTurretTimer = 1200.0f;
         }
@@ -754,26 +757,43 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         }
 
         if (!lookingAround && tankManualTurretTimer <= 0.0f) {
-            CAutomobile* tank = static_cast<CAutomobile*>(car);
+            CAutomobile* autoVeh = static_cast<CAutomobile*>(car);
 #ifdef GTAVC
-            float& turretAngle = *reinterpret_cast<float*>(&tank->fSpecialWepRotH);
+            float& turretH = *reinterpret_cast<float*>(&autoVeh->fSpecialWepRotH);
+            float& turretV = *reinterpret_cast<float*>(&autoVeh->fSpecialWepRotV);
 #else
-            float& turretAngle = tank->m_fCarGunLR;
+            float& turretH = autoVeh->m_fCarGunLR;
+            float& turretV = autoVeh->m_fCarGunUD;
 #endif
             CVector desiredWorldDir(cosf(cam->m_fHorizontalAngle), sinf(cam->m_fHorizontalAngle), 0.0f);
             float localX = DotProduct(desiredWorldDir, mat.right);
             float localY = DotProduct(desiredWorldDir, mat.up);
-            float desiredRelAngle = atan2f(-localX, localY);
-            if (desiredRelAngle < 0.0f)
-                desiredRelAngle += 2.0f * static_cast<float>(M_PI);
 
-            float diff = NormalizeAngle(desiredRelAngle - turretAngle);
-            float maxStep = 0.045f * CTimer::ms_fTimeStep;
-            turretAngle += clamp(diff, -maxStep, maxStep);
-            while (turretAngle < 0.0f)
-                turretAngle += 2.0f * static_cast<float>(M_PI);
-            while (turretAngle >= 2.0f * static_cast<float>(M_PI))
-                turretAngle -= 2.0f * static_cast<float>(M_PI);
+            if (isTank) {
+                float desiredRelAngle = atan2f(-localX, localY);
+                if (desiredRelAngle < 0.0f)
+                    desiredRelAngle += 2.0f * static_cast<float>(M_PI);
+
+                float diff = NormalizeAngle(desiredRelAngle - turretH);
+                float maxStep = 0.045f * CTimer::ms_fTimeStep;
+                turretH += clamp(diff, -maxStep, maxStep);
+                while (turretH < 0.0f)
+                    turretH += 2.0f * static_cast<float>(M_PI);
+                while (turretH >= 2.0f * static_cast<float>(M_PI))
+                    turretH -= 2.0f * static_cast<float>(M_PI);
+            }
+            else if (isFireTruck) {
+                // FireTruckControl uses +sin(rotH) and clamps vertical pitch to [0.05f, 0.30f].
+                float desiredH = atan2f(localX, localY);
+                float diffH = NormalizeAngle(desiredH - turretH);
+                float maxStepH = 0.055f * CTimer::ms_fTimeStep;
+                turretH = NormalizeAngle(turretH + clamp(diffH, -maxStepH, maxStepH));
+
+                float desiredV = clamp(cam->m_fVerticalAngle + 0.25f, 0.05f, 0.30f);
+                float diffV = desiredV - turretV;
+                float maxStepV = 0.025f * CTimer::ms_fTimeStep;
+                turretV = clamp(turretV + clamp(diffV, -maxStepV, maxStepV), 0.05f, 0.30f);
+            }
         }
     }
 

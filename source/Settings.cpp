@@ -25,7 +25,7 @@ void Settings::Read() {
     zoomForAssaultRifles = config["ZoomForAssaultRifles"].asBool(true);
     modernCamera = config["ModernCamera"].asBool(false);
     moveWhileAiming = config["MoveWhileAiming"].asBool(true);
-    aimMovementSpeed = config["AimMovementSpeed"].asInt(0);
+    aimMovementSpeed = config["AimMovementSpeed"].asInt(1);
     sprintWhileAiming = config["SprintWhileAiming"].asBool(false);
     thirdPersonRPG = config["ThirdPersonRPG"].asBool(true);
     vehicleFreeCam = config["VehicleFreeCam"].asBool(true);
