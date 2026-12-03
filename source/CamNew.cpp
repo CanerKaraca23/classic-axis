@@ -13,9 +13,6 @@
 #include "CAutomobile.h"
 #include "CColModel.h"
 #include "tHandlingData.h"
-#ifdef GTAVC
-#include "CBike.h"
-#endif
 
 #include "Settings.h"
 
@@ -611,10 +608,9 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         float speedNorm = clamp((speedMag - 0.15f) / 0.85f, 0.0f, 1.0f);
         targetFOV = baseFOV + speedNorm * 14.0f;
     }
-    cam->m_fFOV = clamp(cam->m_fFOV, 40.0f, 100.0f);
-    interpF(cam->m_fFOV, targetFOV, std::min(1.0f, 0.1f * CTimer::ms_fTimeStep));
-    if (cam->m_fFOV < 40.0f || cam->m_fFOV > 100.0f)
+    if (!(cam->m_fFOV >= 40.0f && cam->m_fFOV <= 100.0f))
         cam->m_fFOV = baseFOV;
+    interpF(cam->m_fFOV, targetFOV, std::min(1.0f, 0.1f * CTimer::ms_fTimeStep));
 
     bool lookBehind = !pad->DisablePlayerControls && pad->GetLookBehindForCar();
     bool lookLeft = !pad->DisablePlayerControls && !lookBehind && pad->GetLookLeft();

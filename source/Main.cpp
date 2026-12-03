@@ -425,23 +425,7 @@ public:
                     if (CAnimBlendAssociation* fireAssoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, info->m_nAnimToPlay))
                         StripLowerBodyNodes(playa, fireAssoc);
                 }
-                CPad* pad = CPad::GetPad(0);
-                bool wantSprint = settings.sprintWhileAiming && pad && pad->GetSprint() &&
-                    (pad->GetPedWalkLeftRight() != 0 || pad->GetPedWalkUpDown() != 0);
-                if (wantSprint) {
-                    if (playa->m_fMoveSpeed > 1.0f)
-                        playa->m_eMoveState = PEDMOVE_SPRINT;
-                }
-                else if (settings.aimMovementSpeed == 0) {
-                    float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
-                    if (playa->m_fMoveSpeed > maxWalkSpeed)
-                        playa->m_fMoveSpeed = maxWalkSpeed;
-                    if (playa->m_eMoveState == PEDMOVE_SPRINT)
-                        playa->m_eMoveState = PEDMOVE_WALK;
-                }
-                else if (playa->m_eMoveState == PEDMOVE_SPRINT) {
-                    playa->m_eMoveState = PEDMOVE_RUN;
-                }
+                ApplyAimMovementSpeed(playa, info);
             }
 
             if (wantsToResetWeaponInfo)
@@ -465,25 +449,7 @@ public:
         onSetRealMoveAnim += [](CPlayerPed* playa) {
             if (settings.moveWhileAiming && playa == FindPlayerPed() && isAiming && !playa->bIsDucking) {
                 const eWeaponType weaponType = playa->m_aWeapons[playa->m_nCurrentWeapon].m_eWeaponType;
-                CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
-                CPad* pad = CPad::GetPad(0);
-                bool wantSprint = settings.sprintWhileAiming && pad && pad->GetSprint() &&
-                    (pad->GetPedWalkLeftRight() != 0 || pad->GetPedWalkUpDown() != 0);
-
-                if (wantSprint) {
-                    if (playa->m_fMoveSpeed > 1.0f)
-                        playa->m_eMoveState = PEDMOVE_SPRINT;
-                }
-                else if (settings.aimMovementSpeed == 0) {
-                    float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
-                    if (playa->m_fMoveSpeed > maxWalkSpeed)
-                        playa->m_fMoveSpeed = maxWalkSpeed;
-                    if (playa->m_eMoveState == PEDMOVE_SPRINT)
-                        playa->m_eMoveState = PEDMOVE_WALK;
-                }
-                else if (playa->m_eMoveState == PEDMOVE_SPRINT) {
-                    playa->m_eMoveState = PEDMOVE_RUN;
-                }
+                ApplyAimMovementSpeed(playa, CWeaponInfo::GetWeaponInfo(weaponType));
             }
         };
 
@@ -932,6 +898,27 @@ public:
     }
 #endif
 
+    static void ApplyAimMovementSpeed(CPlayerPed* playa, CWeaponInfo* info) {
+        CPad* pad = CPad::GetPad(0);
+        bool wantSprint = settings.sprintWhileAiming && pad && pad->GetSprint() &&
+            (pad->GetPedWalkLeftRight() != 0 || pad->GetPedWalkUpDown() != 0);
+        if (wantSprint) {
+            if (playa->m_fMoveSpeed > 1.0f)
+                playa->m_eMoveState = PEDMOVE_SPRINT;
+        }
+        else if (settings.aimMovementSpeed == 0) {
+            float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
+            if (playa->m_fMoveSpeed > maxWalkSpeed)
+                playa->m_fMoveSpeed = maxWalkSpeed;
+            if (playa->m_eMoveState == PEDMOVE_SPRINT)
+                playa->m_eMoveState = PEDMOVE_WALK;
+        }
+        else if (playa->m_eMoveState == PEDMOVE_SPRINT) {
+            playa->m_eMoveState = PEDMOVE_RUN;
+        }
+    }
+
+#ifdef GTA3
     static bool IsLowerBodyBoneName(const char* name) {
         if (!name || !name[0])
             return false;
@@ -949,6 +936,7 @@ public:
                strstr(lower, "leg") != nullptr ||
                strstr(lower, "pelvis") != nullptr;
     }
+#endif
 
     static void StripLowerBodyNodes(CPed* ped, CAnimBlendAssociation* assoc) {
         if (!ped || !ped->m_pRwClump || !assoc)
@@ -1720,7 +1708,6 @@ public:
         eWeaponType weaponType = currentWeapon.m_eWeaponType;
         CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
         const bool hasPadInHands = pXboxPad->HasPadInHands();
-        bool fastReload = CWorld::Players[CWorld::PlayerInFocus].m_bFastReload;
 
         if (WalkKeyDown()) {
             playa->m_fMoveSpeed = 0.0f;
