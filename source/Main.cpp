@@ -18,13 +18,26 @@
 #include "CDraw.h"
 #ifdef GTA3
 #include "RpAnimBlend.h"
+#include "CAnimBlendNode.h"
+#include "CAnimBlendSequence.h"
+#include "eBodyParts.h"
 #else
 #include "common.h"
+#include "CAnimBlendClumpData.h"
+#include "AnimBlendFrameData.h"
 #endif
 
 #include "Settings.h"
 
 #pragma optimize("", off)
+
+static void OnGInputSettingsReload() {
+    if (CamNew && pXboxPad) {
+        CamNew->padSettings.cbSize = sizeof(GINPUT_PAD_SETTINGS);
+        void* res = pXboxPad->SendEvent(GINPUT_EVENT_FETCH_PAD_SETTINGS, &CamNew->padSettings);
+        CamNew->hasPadSettings = (res != nullptr && res != reinterpret_cast<void*>(GINPUT_NO_EVENT));
+    }
+}
 
 class ClassicAxis {
 public:
@@ -40,6 +53,9 @@ public:
     static inline short previousCamMode;
     static inline bool switchTransitionSpeed;
     static inline short savedCamMode;
+    static inline CVector savedCamFront;
+    static inline CVector savedCamUp;
+    static inline bool savedCamVectors;
     static inline bool isSwimming;
 
 #ifdef GTA3
@@ -56,6 +72,11 @@ public:
             GInput_Load(&pXboxPad);
 
             Clear();
+
+            if (pXboxPad && CamNew) {
+                OnGInputSettingsReload();
+                pXboxPad->SendEvent(GINPUT_EVENT_REGISTER_SETTINGS_RELOAD_CALLBACK, reinterpret_cast<void*>(OnGInputSettingsReload));
+            }
 
 #ifdef GTA3
             weaponInfoSet = false;
@@ -75,6 +96,13 @@ public:
 #ifdef GTA3
         plugin::Events::gameProcessEvent += [] {
             if (!weaponInfoSet) {
+                if (settings.thirdPersonRPG) {
+                    CWeaponInfo* rpgInfo = CWeaponInfo::GetWeaponInfo(WEAPONTYPE_ROCKETLAUNCHER);
+                    if (rpgInfo) {
+                        rpgInfo->m_bCanAim = true;
+                        rpgInfo->m_b1stPerson = false;
+                    }
+                }
                 memcpy(&weaponInfo, aWeaponInfo, sizeof(CWeaponInfo) * WEAPONTYPE_HELICANNON + 1);
                 weaponInfoSet = true;
             }
@@ -86,7 +114,7 @@ public:
             if (!CamNew)
                 return;
 
-            CamNew->Process_FollowPed(target, targetOrient, 0.0f, 0.0f);
+            CamNew->Process_FollowPed(cam, target, targetOrient, 0.0f, 0.0f);
         };
 
 #ifdef GTA3
@@ -98,10 +126,68 @@ public:
         plugin::patch::Nop(0x483B8A, 2);
 #endif
 
-        // Fps to 3rd - m16.
+        // Vehicle free camera (decoupled from Tank/Fire Truck turrets)
+        if (settings.vehicleFreeCam) {
+            auto process_FollowCar = [](CCam* cam, int, CVector const& target, float targetOrient, float, float) {
+                if (!CamNew)
+                    return;
+
+                CamNew->Process_FollowCar(cam, target, targetOrient);
+            };
+#ifdef GTA3
+            plugin::patch::RedirectCall(0x459A54, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
+            plugin::patch::RedirectCall(0x459B36, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
+#else
+            plugin::patch::RedirectCall(0x483B3B, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
+            plugin::patch::RedirectCall(0x483B79, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
+            plugin::patch::RedirectCall(0x483C3C, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
+#endif
+        }
+
+        // Separate Tank turret and Fire Truck cannon controls from camera look controls
+        {
+            auto carGunLeftRight = [](CPad* pad, int) -> short {
+                if (!pad || pad->DisablePlayerControls)
+                    return 0;
+
+                if (pXboxPad && pXboxPad->HasPadInHands())
+                    return static_cast<short>((pad->NewState.DPadRight - pad->NewState.DPadLeft) / 2);
+
+                return pad->GetCarGunLeftRight();
+            };
+
+            auto carGunUpDown = [](CPad* pad, int) -> short {
+                if (!pad || pad->DisablePlayerControls)
+                    return 0;
+
+                if (pXboxPad && pXboxPad->HasPadInHands())
+                    return static_cast<short>((pad->NewState.DPadUp - pad->NewState.DPadDown) / 2);
+
+                return pad->GetCarGunUpDown();
+            };
+
+#ifdef GTA3
+            plugin::patch::RedirectCall(0x53D628, (short(__fastcall*)(CPad*, int))carGunLeftRight);
+            plugin::patch::RedirectCall(0x5225D2, (short(__fastcall*)(CPad*, int))carGunLeftRight);
+            plugin::patch::RedirectCall(0x52260E, (short(__fastcall*)(CPad*, int))carGunUpDown);
+#else
+            plugin::patch::RedirectCall(0x5865B8, (short(__fastcall*)(CPad*, int))carGunLeftRight);
+            plugin::patch::RedirectCall(0x57AB72, (short(__fastcall*)(CPad*, int))carGunLeftRight);
+            plugin::patch::RedirectCall(0x57ABAE, (short(__fastcall*)(CPad*, int))carGunUpDown);
+#endif
+        }
+
+        // Fps to 3rd - m16 (and Rocket Launcher when enabled).
 #ifdef GTA3
         plugin::patch::SetChar(0x4F1F72 + 2, -1);
 #else
+        if (settings.thirdPersonRPG) {
+            plugin::patch::Nop(0x5349C8, 2); // Rocket Launcher 3rd-person
+            if (CWeaponInfo* rpgInfo = CWeaponInfo::GetWeaponInfo(WEAPONTYPE_ROCKETLAUNCHER)) {
+                rpgInfo->m_bCanAim = true;
+                rpgInfo->m_b1stPerson = false;
+            }
+        }
         plugin::patch::Set<BYTE>(0x5349DB, 0x90); // M4
         plugin::patch::Set<BYTE>(0x5349DB + 1, 0x90); // M4
         plugin::patch::Set<BYTE>(0x5349E0, 0x90); // Ruger
@@ -160,15 +246,31 @@ public:
 #else
         plugin::ThiscallEvent <plugin::AddressList<0x52B749, plugin::H_CALL, 0x52B9B4, plugin::H_CALL>, plugin::PRIORITY_BEFORE, plugin::ArgPick3N<CWeapon*, 0, CEntity*, 1, CVector*, 2>, char(CWeapon*, CEntity*, CVector*)> onFiring;
 #endif
-        onFiring.before += [](CWeapon*, CEntity*, CVector*) {
+        onFiring.before += [](CWeapon* weapon, CEntity* shooter, CVector*) {
             if (savedCamMode == -1) {
-                savedCamMode = TheCamera.m_asCams[TheCamera.m_nActiveCam].m_nCamMode;
-                TheCamera.m_asCams[TheCamera.m_nActiveCam].m_nCamMode = MODE_FOLLOW_PED;
+                CCam& activeCam = TheCamera.m_asCams[TheCamera.m_nActiveCam];
+                savedCamMode = activeCam.m_nCamMode;
+                if (settings.thirdPersonRPG && weapon && shooter == FindPlayerPed() &&
+                    weapon->m_eWeaponType == WEAPONTYPE_ROCKETLAUNCHER) {
+                    savedCamFront = activeCam.m_vecFront;
+                    savedCamUp = activeCam.m_vecUp;
+                    savedCamVectors = true;
+                    SetThirdPersonRPGCamVectors(static_cast<CPlayerPed*>(shooter), &activeCam);
+                }
+                else {
+                    activeCam.m_nCamMode = MODE_FOLLOW_PED;
+                }
             }
         };
         onFiring.after += [](CWeapon*, CEntity*, CVector*) {
             if (savedCamMode != -1) {
-                TheCamera.m_asCams[TheCamera.m_nActiveCam].m_nCamMode = savedCamMode;
+                CCam& activeCam = TheCamera.m_asCams[TheCamera.m_nActiveCam];
+                activeCam.m_nCamMode = savedCamMode;
+                if (savedCamVectors) {
+                    activeCam.m_vecFront = savedCamFront;
+                    activeCam.m_vecUp = savedCamUp;
+                    savedCamVectors = false;
+                }
                 savedCamMode = -1;
             }
         };
@@ -263,6 +365,8 @@ public:
             CVector target = {};
             float targetOrient = 0.0f;
             CEntity* e = cam->m_pCamTargetEntity;
+            if (!e)
+                return;
             target = e->GetPosition();
 
             CMatrix& mat = e->GetMatrix();
@@ -273,7 +377,7 @@ public:
 
             switch (cam->m_nCamMode) {
                 case MODE_AIMWEAPON:
-                    CamNew->Process_AimWeapon(target, targetOrient, 0.0f, 0.0f);
+                    CamNew->Process_AimWeapon(cam, target, targetOrient, 0.0f, 0.0f);
                     break;
             }
         };
@@ -311,10 +415,67 @@ public:
             CPlayerPed* playa = static_cast<CPlayerPed*>(ped);
 
 #ifdef GTA3
+            if (settings.moveWhileAiming && isAiming && !playa->bIsDucking) {
+                const eWeaponType weaponType = playa->m_aWeapons[playa->m_nCurrentWeapon].m_eWeaponType;
+                CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
+                if (info) {
+                    if (CAnimBlendAssociation* fireAssoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, info->m_nAnimToPlay))
+                        StripLowerBodyNodes(playa, fireAssoc);
+                }
+                float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
+                if (playa->m_fMoveSpeed > maxWalkSpeed)
+                    playa->m_fMoveSpeed = maxWalkSpeed;
+            }
+
             if (wantsToResetWeaponInfo)
                 ResetWeaponInfo(playa);
 #endif
         };
+
+#ifdef GTAVC
+        // Move while aiming and shooting (VC): keep leg strafe speed/state intact and strip lower-body weapon bones.
+        auto onSetAttackMoveState = [](CPed* ped, int, eMoveState state) {
+            if (settings.moveWhileAiming && ped == FindPlayerPed() && isAiming && !ped->bIsDucking) {
+                CPad* pad = CPad::GetPad(0);
+                if (pad && (pad->GetPedWalkLeftRight() != 0 || pad->GetPedWalkUpDown() != 0))
+                    return;
+            }
+            ped->SetMoveState(state);
+        };
+        plugin::patch::RedirectCall(0x52D8F0, (void(__fastcall*)(CPed*, int, eMoveState))onSetAttackMoveState);
+
+        static plugin::ThiscallEvent<plugin::AddressList<0x535A1E, plugin::H_CALL, 0x535A72, plugin::H_CALL>, plugin::PRIORITY_BEFORE, plugin::ArgPickN<CPlayerPed*, 0>, void(CPlayerPed*)> onSetRealMoveAnim;
+        onSetRealMoveAnim += [](CPlayerPed* playa) {
+            if (settings.moveWhileAiming && playa == FindPlayerPed() && isAiming && !playa->bIsDucking) {
+                const eWeaponType weaponType = playa->m_aWeapons[playa->m_nCurrentWeapon].m_eWeaponType;
+                CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
+                float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
+                if (playa->m_fMoveSpeed > maxWalkSpeed)
+                    playa->m_fMoveSpeed = maxWalkSpeed;
+            }
+        };
+
+        static plugin::ThiscallEvent<plugin::AddressList<0x537D77, plugin::H_CALL>, plugin::PRIORITY_AFTER, plugin::ArgPick2N<CPlayerPed*, 0, CPad*, 1>, void(CPlayerPed*, CPad*)> onProcessPlayerWeapon;
+        onProcessPlayerWeapon += [](CPlayerPed* playa, CPad*) {
+            if (settings.moveWhileAiming && playa == FindPlayerPed() && isAiming && !playa->bIsDucking) {
+                if (CAnimBlendAssociation* fireAssoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, ANIM_UNARMED_PUNCHR))
+                    StripLowerBodyNodes(playa, fireAssoc);
+            }
+        };
+
+        if (settings.thirdPersonRPG) {
+            auto onProcessWeaponAttack = [](CPed* ped, int, CEntity* target) {
+                if (settings.thirdPersonRPG && ped == FindPlayerPed() &&
+                    ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType == WEAPONTYPE_ROCKETLAUNCHER) {
+                    FireThirdPersonRPG(static_cast<CPlayerPed*>(ped));
+                    return;
+                }
+                ped->SetAttack(target);
+            };
+            plugin::patch::RedirectCall(0x534C84, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
+            plugin::patch::RedirectCall(0x534CAB, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
+        }
+#endif
 
 #ifdef GTA3
         plugin::patch::SetChar(0x50554C + 1, 0);
@@ -488,9 +649,6 @@ public:
         plugin::patch::Nop(0x4E6808, 2);
 
         plugin::patch::Set<BYTE>(0x4E6C65, 0xEB);
-
-        // Fix fast reload
-        plugin::patch::Set<BYTE>(0x55C867, 0xEB);
 #else
         // Minigun cannon rotation fix
         plugin::patch::Nop(0x537454, 7);
@@ -501,9 +659,6 @@ public:
         // Stories like aiming arm
         if (settings.storiesPointingArm)
             plugin::patch::SetFloat(0x694720, 0.0f);
-
-        // Fix fast reload
-        plugin::patch::Set<BYTE>(0x5D4B85, 0xEB);
 #endif
 
         // Fix aiming direction
@@ -585,9 +740,13 @@ public:
         if (!CamNew)
             CamNew = std::make_unique<CCamNew>();
 
-        previousCamMode = CamNew->cam->m_nCamMode;
-        previousHorAngle = CamNew->cam->m_fHorizontalAngle;
-        previousVerAngle = CamNew->cam->m_fVerticalAngle;
+        CamNew->ResetPedCamState();
+        CamNew->ResetCarCamState();
+
+        short camMode = CamNew->cam ? CamNew->cam->m_nCamMode : static_cast<short>(MODE_FOLLOW_PED);
+        previousCamMode = (camMode == MODE_AIMWEAPON) ? static_cast<short>(MODE_FOLLOW_PED) : camMode;
+        previousHorAngle = CamNew->cam ? CamNew->cam->m_fHorizontalAngle : 0.0f;
+        previousVerAngle = CamNew->cam ? CamNew->cam->m_fVerticalAngle : 0.0f;
         camUseCurrentAngle = false;
 
 #ifdef GTA3
@@ -595,7 +754,143 @@ public:
 #endif
 
         savedCamMode = -1;
+        savedCamFront = {};
+        savedCamUp = {};
+        savedCamVectors = false;
         isSwimming = false;
+    }
+
+    static bool IsLowerBodyBoneName(const char* name) {
+        if (!name || !name[0])
+            return false;
+        if (_stricmp(name, "Player") == 0 || _stricmp(name, "Root") == 0 ||
+            _stricmp(name, "Pelvis") == 0 || _stricmp(name, "Waist") == 0 ||
+            _stricmp(name, "Spine") == 0 || _stricmp(name, "Swaist") == 0 ||
+            _stricmp(name, "Smid") == 0)
+            return true;
+        char lower[32] = {};
+        for (int i = 0; i < 31 && name[i]; ++i)
+            lower[i] = static_cast<char>(tolower(static_cast<unsigned char>(name[i])));
+        return strstr(lower, "thigh") != nullptr ||
+               strstr(lower, "calf") != nullptr ||
+               strstr(lower, "foot") != nullptr ||
+               strstr(lower, "leg") != nullptr ||
+               strstr(lower, "pelvis") != nullptr;
+    }
+
+    static void StripLowerBodyNodes(CPed* ped, CAnimBlendAssociation* assoc) {
+        if (!ped || !ped->m_pRwClump || !assoc)
+            return;
+
+#ifdef GTAVC
+        RwInt32 clumpOffset = *reinterpret_cast<RwInt32*>(0x978798);
+        CAnimBlendClumpData* clumpData = *reinterpret_cast<CAnimBlendClumpData**>(reinterpret_cast<char*>(ped->m_pRwClump) + clumpOffset);
+        if (!clumpData || !clumpData->m_pFrames || !assoc->m_pNodeArray)
+            return;
+
+        int count = std::min<int>(assoc->m_nNumBlendNodes, clumpData->m_nNumFrames);
+        for (int i = 0; i < count; ++i) {
+            unsigned int boneId = clumpData->m_pFrames[i].m_nNodeId;
+            if (boneId == 0 || boneId == 1 || boneId == 2 ||
+                boneId == 41 || boneId == 42 || boneId == 43 ||
+                boneId == 51 || boneId == 52 || boneId == 53) {
+                // CAnimBlendNode stride is 0x1C, m_pAnimBlendSequence is at +0x14.
+                *reinterpret_cast<void**>(reinterpret_cast<char*>(assoc->m_pNodeArray) + i * 0x1C + 0x14) = nullptr;
+            }
+        }
+        assoc->m_nFlags |= ANIMATION_PARTIAL;
+        assoc->m_nFlags &= ~(ANIMATION_MOVEMENT | ANIMATION_FLAG800);
+#else
+        if (!assoc->m_pAnimBlendNodeArray)
+            return;
+
+        CAnimBlendClumpData* clumpData = *RWPLUGINOFFSET(CAnimBlendClumpData*, ped->m_pRwClump, ClumpOffset);
+        for (int i = 0; i < assoc->m_nNumBlendNodes; ++i) {
+            CAnimBlendNode& node = assoc->m_pAnimBlendNodeArray[i];
+            bool strip = false;
+            if (clumpData && clumpData->m_pFrames && i < clumpData->m_nNumFrames) {
+                AnimBlendFrameData* frame = &clumpData->m_pFrames[i];
+                if (i == 0 ||
+                    frame == ped->m_apFrames[LOWER_LEG_L] ||
+                    frame == ped->m_apFrames[UPPER_LEG_L] ||
+                    frame == ped->m_apFrames[UPPER_LEG_R] ||
+                    frame == ped->m_apFrames[FOOT_L] ||
+                    frame == ped->m_apFrames[FOOT_R] ||
+                    frame == ped->m_apFrames[LOWER_LEG_R]) {
+                    strip = true;
+                }
+            }
+            if (!strip && node.m_pAnimBlendSequence)
+                strip = IsLowerBodyBoneName(node.m_pAnimBlendSequence->szName);
+
+            if (strip)
+                node.m_pAnimBlendSequence = nullptr;
+        }
+        assoc->m_nFlags |= ASSOC_PARTIAL;
+        assoc->m_nFlags &= ~ASSOC_MOVEMENT;
+#endif
+    }
+
+    static CVector SetThirdPersonRPGCamVectors(CPlayerPed* playa, CCam* cam) {
+        CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(WEAPONTYPE_ROCKETLAUNCHER);
+        CVector firePos = playa->GetPosition() + CVector(0.0f, 0.0f, 0.55f);
+        CVector aimDir = playa->GetMatrix().up;
+
+        if (isAiming && cam && info) {
+            CVector src, dst;
+            TheCamera.Find3rdPersonCamTargetVector(info->m_fRange, cam->m_vecSource, src, dst);
+            CColPoint colPoint = {};
+            CEntity* hitEntity = nullptr;
+            CWorld::pIgnoreEntity = playa;
+            bool hit = CWorld::ProcessLineOfSight(src, dst, colPoint, hitEntity, true, true, true, true, true, false, false
+#ifdef GTAVC
+                , false
+#endif
+            );
+            CWorld::pIgnoreEntity = nullptr;
+            CVector targetPt = hit ? colPoint.m_vecPoint : dst;
+            aimDir = targetPt - firePos;
+        }
+
+        if (aimDir.Magnitude() < 0.001f)
+            aimDir = cam ? cam->m_vecFront : CVector(0.0f, 1.0f, 0.0f);
+        aimDir.Normalize();
+
+        if (cam) {
+            cam->m_nCamMode = MODE_ROCKET_LAUNCHER;
+            cam->m_vecFront = aimDir;
+            CVector right = CrossProduct(aimDir, CVector(0.0f, 0.0f, 1.0f));
+            if (right.Magnitude() < 0.001f)
+                right = CVector(1.0f, 0.0f, 0.0f);
+            right.Normalize();
+            cam->m_vecUp = CrossProduct(right, aimDir);
+        }
+
+        return firePos + aimDir * 0.9f;
+    }
+
+    static void FireThirdPersonRPG(CPlayerPed* playa) {
+        if (!playa)
+            return;
+
+        CWeapon& weapon = playa->m_aWeapons[playa->m_nCurrentWeapon];
+        if (weapon.m_eWeaponType != WEAPONTYPE_ROCKETLAUNCHER || !weapon.HasWeaponAmmoToBeUsed())
+            return;
+
+        if (weapon.m_eWeaponState != WEAPONSTATE_READY && weapon.m_eWeaponState != WEAPONSTATE_FIRING)
+            return;
+
+        CCam* cam = &TheCamera.m_asCams[TheCamera.m_nActiveCam];
+        short oldMode = cam->m_nCamMode;
+        CVector oldFront = cam->m_vecFront;
+        CVector oldUp = cam->m_vecUp;
+
+        CVector firePos = SetThirdPersonRPGCamVectors(playa, cam);
+        weapon.Fire(playa, &firePos);
+
+        cam->m_nCamMode = oldMode;
+        cam->m_vecFront = oldFront;
+        cam->m_vecUp = oldUp;
     }
 
     static bool IsAbleToAim(CPed* ped) {
@@ -609,6 +904,9 @@ public:
             || weaponType == WEAPONTYPE_BRASSKNUCKLE
 #endif
             )
+            return false;
+
+        if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER && ped->bIsDucking)
             return false;
 
         switch (s) {
@@ -633,6 +931,9 @@ public:
         const eWeaponType weaponType = ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType;
         CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
 
+        if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER)
+            return false;
+
         switch (weaponType) {
             case WEAPONTYPE_SNIPERRIFLE:
             case WEAPONTYPE_ROCKETLAUNCHER:
@@ -655,6 +956,9 @@ public:
 #endif
             )
             return false;
+
+        if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER)
+            return !ped->bIsDucking;
 
         switch (weaponType) {
             case WEAPONTYPE_FLAMETHROWER:
@@ -695,6 +999,9 @@ public:
             )
             return true;
 
+        if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER)
+            return false;
+
 #ifdef GTA3
         switch (weaponType) {
             case WEAPONTYPE_UNARMED:
@@ -722,6 +1029,9 @@ public:
 #endif
             )
             return false;
+
+        if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER)
+            return !ped->bIsDucking;
 
         switch (weaponType) {
             case WEAPONTYPE_FLAMETHROWER:
@@ -1220,8 +1530,40 @@ public:
         isAiming = false;
         ignoreRotation = false;
 
-        if (IsType1stPerson(playa))
+        auto restoreAimCam = [&]() {
+            if (mode == MODE_AIMWEAPON && !pad->DisablePlayerControls && playa->IsPedInControl()) {
+                short targetMode = (previousCamMode == MODE_AIMWEAPON || previousCamMode == MODE_NONE)
+                    ? static_cast<short>(MODE_FOLLOW_PED)
+                    : previousCamMode;
+                TheCamera.TakeControl(FindPlayerPed(), targetMode, 1, 0);
+                TheCamera.m_bLookingAtPlayer = true;
+                switchTransitionSpeed = true;
+                previousHorAngle = cam.m_fHorizontalAngle;
+                previousVerAngle = cam.m_fVerticalAngle;
+                previousCamMode = targetMode;
+            }
+        };
+
+#ifdef GTA3
+        if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER &&
+            (mode == MODE_ROCKET_LAUNCHER || playa->m_ePedState == PEDSTATE_ROCKET_MODE)) {
+            TheCamera.ClearPlayerWeaponMode();
+            if (playa->m_ePedState == PEDSTATE_ROCKET_MODE)
+                playa->RestorePreviousState();
+            mode = TheCamera.m_asCams[TheCamera.m_nActiveCam].m_nCamMode;
+        }
+#endif
+
+        if (IsType1stPerson(playa)) {
+            if (wasPointing) {
+                playa->ClearPointGunAt();
+                playa->ClearWeaponTarget();
+                wasPointing = false;
+                wasCrouching = false;
+            }
+            restoreAimCam();
             return;
+        }
 
         if (!pad->DisablePlayerControls && IsAbleToAim(playa) &&
 #ifdef GTA3
@@ -1237,7 +1579,7 @@ public:
                 previousHorAngle = cam.m_fHorizontalAngle;
                 previousVerAngle = cam.m_fVerticalAngle;
 
-                previousCamMode = mode;
+                previousCamMode = (mode == MODE_AIMWEAPON) ? static_cast<short>(MODE_FOLLOW_PED) : mode;
             }
 
             CEntity* p = playa->m_pPointGunAt;
@@ -1300,12 +1642,14 @@ public:
                 torsoPitch = playa->m_fFPSMoveHeading;
             }
 
-            if (playa->m_vecMoveSpeed.Magnitude() < 0.01f)
+            if (!settings.moveWhileAiming && playa->m_vecMoveSpeed.Magnitude() < 0.01f)
                 forceRealMoveAnim = true;
 
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sHead, playa->m_PedIK.m_sHead.m_fYaw, 0.0f, playa->m_PedIK.ms_headInfo);
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, torsoPitch, playa->m_PedIK.ms_torsoInfo);
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sLowerArm, 0.0f, playa->m_fFPSMoveHeading, playa->m_PedIK.ms_lowerArmInfo);
+
+            const bool isThirdPersonRPG = (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER);
 
 #ifdef GTA3
             CAnimBlendAssociation* anim = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, info->m_nAnimToPlay);
@@ -1320,19 +1664,23 @@ public:
                 point = false;
             }
 
-            bool relState = (currentWeapon.m_eWeaponState == WEAPONSTATE_RELOADING && !fastReload);
+            bool relState = (currentWeapon.m_eWeaponState == WEAPONSTATE_RELOADING);
             if (pad->GetWeapon() && currentWeapon.m_nAmmoInClip > 0)
                 point = false;
-
-            if (anim && pad->GetWeapon() && currentWeapon.m_eWeaponState == WEAPONSTATE_RELOADING && fastReload) {
-                anim->m_fCurrentTime = info->m_fAnimLoopEnd;
-            }
 
             if (currentWeapon.m_eWeaponState == WEAPONSTATE_OUT_OF_AMMO || relState)
                 point = false;
 
             if (animRel)
                 point = true;
+
+            if (settings.moveWhileAiming && !playa->bIsDucking && anim)
+                StripLowerBodyNodes(playa, anim);
+
+#ifdef GTA3
+            if (isThirdPersonRPG && pad->GetWeapon())
+                FireThirdPersonRPG(playa);
+#endif
 
             if (point) {
                 if (playa->m_ePedState != PEDSTATE_AIMGUN) {
@@ -1341,7 +1689,10 @@ public:
 
                     playa->m_ePedState = PEDSTATE_AIMGUN;
                     playa->bIsPointingGunAt = true;
-                    playa->SetMoveState(PEDMOVE_STILL);
+                    if (!settings.moveWhileAiming || playa->bIsDucking ||
+                        (pad->GetPedWalkLeftRight() == 0 && pad->GetPedWalkUpDown() == 0)) {
+                        playa->SetMoveState(PEDMOVE_STILL);
+                    }
 
 #ifdef GTA3
                     const int animToPlay2 = ANIM_MAN_RBLOCK_CSHOOT;
@@ -1353,24 +1704,30 @@ public:
                     const int groupId = info->m_nAnimToPlay;
 #endif
 
-                    CAnimBlendAssociation* assoc = NULL;
-                    if (playa->bCrouchWhenShooting && playa->bIsDucking) {
-                        assoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, animToPlay2);
-                    }
-                    else {
-                        assoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, animToPlay);
-                    }
-
-                    if (!assoc || assoc->m_fBlendDelta < 0.0f) {
+                    if (!isThirdPersonRPG) {
+                        CAnimBlendAssociation* assoc = NULL;
                         if (playa->bCrouchWhenShooting && playa->bIsDucking) {
-                            assoc = CAnimManager::BlendAnimation(playa->m_pRwClump, groupId, animToPlay2, 4.0f);
+                            assoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, animToPlay2);
                         }
                         else {
-                            assoc = CAnimManager::AddAnimation(playa->m_pRwClump, groupId, animToPlay);
+                            assoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, animToPlay);
                         }
 
-                        assoc->m_fBlendAmount = 0.0f;
-                        assoc->m_fBlendDelta = 8.0f;
+                        if (!assoc || assoc->m_fBlendDelta < 0.0f) {
+                            if (playa->bCrouchWhenShooting && playa->bIsDucking) {
+                                assoc = CAnimManager::BlendAnimation(playa->m_pRwClump, groupId, animToPlay2, 4.0f);
+                            }
+                            else {
+                                assoc = CAnimManager::AddAnimation(playa->m_pRwClump, groupId, animToPlay);
+                            }
+
+                            if (assoc) {
+                                assoc->m_fBlendAmount = 0.0f;
+                                assoc->m_fBlendDelta = 8.0f;
+                                if (settings.moveWhileAiming && !playa->bIsDucking)
+                                    StripLowerBodyNodes(playa, assoc);
+                            }
+                        }
                     }
                 }
             }
@@ -1410,17 +1767,10 @@ public:
 #endif
                 }
 
-                if (mode != previousCamMode && !pad->DisablePlayerControls && playa->IsPedInControl()) {
-                    TheCamera.TakeControl(FindPlayerPed(), previousCamMode, 1, 0);
-                    TheCamera.m_bLookingAtPlayer = true;
-                    switchTransitionSpeed = true;
-                    previousHorAngle = cam.m_fHorizontalAngle;
-                    previousVerAngle = cam.m_fVerticalAngle;
-                    previousCamMode = mode;
-                }
-
                 wasPointing = false;
             }
+
+            restoreAimCam();
         }
 
         if (playa->m_ePedState == PEDSTATE_ATTACK && IsAbleToAim(playa) && ((IsTypeTwoHanded(playa) && !IsTypeMelee(playa) && mode == MODE_FOLLOW_PED))) {

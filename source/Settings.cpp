@@ -24,6 +24,9 @@ void Settings::Read() {
     rightAnalogStickSensitivityY = config["RightAnalogStickSensitivityY"].asFloat(1.0f);
     zoomForAssaultRifles = config["ZoomForAssaultRifles"].asBool(true);
     modernCamera = config["ModernCamera"].asBool(false);
+    moveWhileAiming = config["MoveWhileAiming"].asBool(true);
+    thirdPersonRPG = config["ThirdPersonRPG"].asBool(true);
+    vehicleFreeCam = config["VehicleFreeCam"].asBool(true);
 #ifdef GTA3
     crouchKey = config["CrouchKey"].asString("C");
 #endif

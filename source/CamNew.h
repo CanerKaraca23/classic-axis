@@ -30,11 +30,26 @@ public:
     bool doFovChanges;
     float duckOffset;
 
+    CVector prevFollowSource;
+    bool hasPrevFollowSource;
+    CEntity* prevFollowTarget;
+    float smoothedFollowDist;
+
+    float carCamManualTimer;
+    float carCamSmoothedDist;
+    CEntity* prevCarTarget;
+    bool wasCarCamLookingAround;
+    GINPUT_PAD_SETTINGS padSettings;
+    bool hasPadSettings;
+
 public:
     CCamNew();
     ~CCamNew();
-    void Process_FollowPed(CVector const&, float targetOrient, float, float);
-    void Process_AimWeapon(CVector const&, float targetOrient, float, float);
+    void ResetPedCamState();
+    void ResetCarCamState();
+    void Process_FollowPed(CCam* activeCam, CVector const&, float targetOrient, float, float);
+    void Process_AimWeapon(CCam* activeCam, CVector const&, float targetOrient, float, float);
+    void Process_FollowCar(CCam* activeCam, CVector const& target, float targetOrient);
     void Process_AvoidCollisions(float length);
     void Process_CrouchOffset(float &offset);
     void GetVectorsReadyForRW();

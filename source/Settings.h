@@ -22,6 +22,9 @@ public:
     float rightAnalogStickSensitivityY;
     bool zoomForAssaultRifles;
     bool modernCamera;
+    bool moveWhileAiming;
+    bool thirdPersonRPG;
+    bool vehicleFreeCam;
 
 #ifdef GTA3
     std::string crouchKey;
