@@ -23,8 +23,11 @@ public:
     bool zoomForAssaultRifles;
     bool modernCamera;
     bool moveWhileAiming;
+    int aimMovementSpeed;
+    bool sprintWhileAiming;
     bool thirdPersonRPG;
     bool vehicleFreeCam;
+    bool tankTurretFollowCamera;
 
 #ifdef GTA3
     std::string crouchKey;

@@ -25,6 +25,7 @@
 #include "common.h"
 #include "CAnimBlendClumpData.h"
 #include "AnimBlendFrameData.h"
+#include "CParticle.h"
 #endif
 
 #include "Settings.h"
@@ -57,6 +58,8 @@ public:
     static inline CVector savedCamUp;
     static inline bool savedCamVectors;
     static inline bool isSwimming;
+    static inline float rpgRecoilPitch;
+    static inline unsigned int lastSpineCompFrame;
 
 #ifdef GTA3
     static inline bool wantsToResetWeaponInfo;
@@ -422,9 +425,23 @@ public:
                     if (CAnimBlendAssociation* fireAssoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, info->m_nAnimToPlay))
                         StripLowerBodyNodes(playa, fireAssoc);
                 }
-                float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
-                if (playa->m_fMoveSpeed > maxWalkSpeed)
-                    playa->m_fMoveSpeed = maxWalkSpeed;
+                CPad* pad = CPad::GetPad(0);
+                bool wantSprint = settings.sprintWhileAiming && pad && pad->GetSprint() &&
+                    (pad->GetPedWalkLeftRight() != 0 || pad->GetPedWalkUpDown() != 0);
+                if (wantSprint) {
+                    if (playa->m_fMoveSpeed > 1.0f)
+                        playa->m_eMoveState = PEDMOVE_SPRINT;
+                }
+                else if (settings.aimMovementSpeed == 0) {
+                    float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
+                    if (playa->m_fMoveSpeed > maxWalkSpeed)
+                        playa->m_fMoveSpeed = maxWalkSpeed;
+                    if (playa->m_eMoveState == PEDMOVE_SPRINT)
+                        playa->m_eMoveState = PEDMOVE_WALK;
+                }
+                else if (playa->m_eMoveState == PEDMOVE_SPRINT) {
+                    playa->m_eMoveState = PEDMOVE_RUN;
+                }
             }
 
             if (wantsToResetWeaponInfo)
@@ -449,9 +466,24 @@ public:
             if (settings.moveWhileAiming && playa == FindPlayerPed() && isAiming && !playa->bIsDucking) {
                 const eWeaponType weaponType = playa->m_aWeapons[playa->m_nCurrentWeapon].m_eWeaponType;
                 CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
-                float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
-                if (playa->m_fMoveSpeed > maxWalkSpeed)
-                    playa->m_fMoveSpeed = maxWalkSpeed;
+                CPad* pad = CPad::GetPad(0);
+                bool wantSprint = settings.sprintWhileAiming && pad && pad->GetSprint() &&
+                    (pad->GetPedWalkLeftRight() != 0 || pad->GetPedWalkUpDown() != 0);
+
+                if (wantSprint) {
+                    if (playa->m_fMoveSpeed > 1.0f)
+                        playa->m_eMoveState = PEDMOVE_SPRINT;
+                }
+                else if (settings.aimMovementSpeed == 0) {
+                    float maxWalkSpeed = (info && info->m_bHeavy) ? 0.85f : 0.99f;
+                    if (playa->m_fMoveSpeed > maxWalkSpeed)
+                        playa->m_fMoveSpeed = maxWalkSpeed;
+                    if (playa->m_eMoveState == PEDMOVE_SPRINT)
+                        playa->m_eMoveState = PEDMOVE_WALK;
+                }
+                else if (playa->m_eMoveState == PEDMOVE_SPRINT) {
+                    playa->m_eMoveState = PEDMOVE_RUN;
+                }
             }
         };
 
@@ -461,6 +493,10 @@ public:
                 if (CAnimBlendAssociation* fireAssoc = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, ANIM_UNARMED_PUNCHR))
                     StripLowerBodyNodes(playa, fireAssoc);
             }
+        };
+
+        plugin::Events::pedRenderEvent.before += [](CPed* ped) {
+            CompensateUpperBodyYaw(ped);
         };
 
         if (settings.thirdPersonRPG) {
@@ -758,7 +794,121 @@ public:
         savedCamUp = {};
         savedCamVectors = false;
         isSwimming = false;
+        rpgRecoilPitch = 0.0f;
+        lastSpineCompFrame = 0;
     }
+
+#ifdef GTAVC
+    static RtQuat QuatMul(const RtQuat& a, const RtQuat& b) {
+        RtQuat r;
+        r.imag.x = a.real * b.imag.x + a.imag.x * b.real + a.imag.y * b.imag.z - a.imag.z * b.imag.y;
+        r.imag.y = a.real * b.imag.y - a.imag.x * b.imag.z + a.imag.y * b.real + a.imag.z * b.imag.x;
+        r.imag.z = a.real * b.imag.z + a.imag.x * b.imag.y - a.imag.y * b.imag.x + a.imag.z * b.real;
+        r.real = a.real * b.real - a.imag.x * b.imag.x - a.imag.y * b.imag.y - a.imag.z * b.imag.z;
+        return r;
+    }
+
+    static RtQuat QuatConj(const RtQuat& q) {
+        RtQuat r;
+        r.imag.x = -q.imag.x;
+        r.imag.y = -q.imag.y;
+        r.imag.z = -q.imag.z;
+        r.real = q.real;
+        return r;
+    }
+
+    static RtQuat QuatNormalize(const RtQuat& q) {
+        float mag = sqrtf(q.imag.x * q.imag.x + q.imag.y * q.imag.y + q.imag.z * q.imag.z + q.real * q.real);
+        if (mag < 0.0001f)
+            return { { 0.0f, 0.0f, 0.0f }, 1.0f };
+        float inv = 1.0f / mag;
+        return { { q.imag.x * inv, q.imag.y * inv, q.imag.z * inv }, q.real * inv };
+    }
+
+    static bool GetWeaponExpectedRootYaw(eWeaponType weaponType, float& outYaw) {
+        switch (weaponType) {
+            case WEAPONTYPE_FLAMETHROWER:
+            case WEAPONTYPE_MINIGUN:
+                outYaw = -0.630f; // FLAME_fire Root yaw (-36.1 deg)
+                return true;
+            case WEAPONTYPE_UZI:
+            case WEAPONTYPE_MP5:
+            case WEAPONTYPE_PISTOL:
+            case WEAPONTYPE_TEC9:
+            case WEAPONTYPE_SILENCED_INGRAM:
+                outYaw = -1.143f; // UZI_fire / IDLE_stance Root yaw (-65.5 deg)
+                return true;
+            case WEAPONTYPE_M4:
+            case WEAPONTYPE_RUGER:
+            case WEAPONTYPE_SHOTGUN:
+            case WEAPONTYPE_SPAS12_SHOTGUN:
+            case WEAPONTYPE_STUBBY_SHOTGUN:
+            case WEAPONTYPE_PYTHON:
+            case WEAPONTYPE_M60:
+            case WEAPONTYPE_ROCKETLAUNCHER:
+                outYaw = -1.215f; // RIFLE_fire / python_fire / shotgun_fire Root yaw (-69.6 deg)
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static void CompensateUpperBodyYaw(CPed* ped) {
+        if (!settings.moveWhileAiming || !isAiming || !ped || ped != FindPlayerPed() ||
+            ped->bIsDucking || ped->m_bInVehicle || !ped->m_pRwClump)
+            return;
+
+        if (lastSpineCompFrame == CTimer::m_FrameCounter)
+            return;
+
+        const eWeaponType weaponType = ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType;
+        float expectedRootYaw = 0.0f;
+        if (!GetWeaponExpectedRootYaw(weaponType, expectedRootYaw))
+            return;
+
+        RwInt32 clumpOffset = *reinterpret_cast<RwInt32*>(0x978798);
+        CAnimBlendClumpData* clumpData = *reinterpret_cast<CAnimBlendClumpData**>(reinterpret_cast<char*>(ped->m_pRwClump) + clumpOffset);
+        if (!clumpData || !clumpData->m_pFrames)
+            return;
+
+        AnimBlendFrameData* rootFrame = nullptr;
+        AnimBlendFrameData* pelvisFrame = nullptr;
+        AnimBlendFrameData* spineFrame = nullptr;
+
+        for (int i = 0; i < clumpData->m_nNumFrames; ++i) {
+            unsigned int boneId = clumpData->m_pFrames[i].m_nNodeId;
+            if (boneId == 0)
+                rootFrame = &clumpData->m_pFrames[i];
+            else if (boneId == 1)
+                pelvisFrame = &clumpData->m_pFrames[i];
+            else if (boneId == 2)
+                spineFrame = &clumpData->m_pFrames[i];
+        }
+
+        if (!rootFrame || !pelvisFrame || !spineFrame ||
+            !rootFrame->m_pFrame || !pelvisFrame->m_pFrame || !spineFrame->m_pFrame)
+            return;
+
+        const RtQuat qRoot = *reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(rootFrame->m_pFrame) + 0x08);
+        const RtQuat qPelvis = *reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(pelvisFrame->m_pFrame) + 0x08);
+        RtQuat* qSpine = reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(spineFrame->m_pFrame) + 0x08);
+
+        float currRootYaw = 2.0f * atan2f(qRoot.imag.z, qRoot.real);
+        float yawDelta = expectedRootYaw - currRootYaw;
+        while (yawDelta >= static_cast<float>(M_PI)) yawDelta -= 2.0f * static_cast<float>(M_PI);
+        while (yawDelta < -static_cast<float>(M_PI)) yawDelta += 2.0f * static_cast<float>(M_PI);
+
+        if (fabsf(yawDelta) > 0.001f) {
+            float half = yawDelta * 0.5f;
+            RtQuat qYawDiff = { { 0.0f, 0.0f, sinf(half) }, cosf(half) };
+            // Rotate Spine in Pelvis space so Spine * Pelvis * Root preserves standing aim alignment.
+            RtQuat qComp = QuatMul(QuatMul(qPelvis, qYawDiff), QuatConj(qPelvis));
+            *qSpine = QuatNormalize(QuatMul(*qSpine, qComp));
+            lastSpineCompFrame = CTimer::m_FrameCounter;
+            ped->UpdateRpHAnim();
+        }
+    }
+#endif
 
     static bool IsLowerBodyBoneName(const char* name) {
         if (!name || !name[0])
@@ -831,11 +981,23 @@ public:
 #endif
     }
 
-    static CVector SetThirdPersonRPGCamVectors(CPlayerPed* playa, CCam* cam) {
+    static CVector SetThirdPersonRPGCamVectors(CPlayerPed* playa, CCam* cam, CVector* outMuzzleTip = nullptr, CVector* outRearExhaust = nullptr) {
         CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(WEAPONTYPE_ROCKETLAUNCHER);
-        CVector firePos = playa->GetPosition() + CVector(0.0f, 0.0f, 0.55f);
-        CVector aimDir = playa->GetMatrix().up;
+        CVector handPos = playa->GetPosition() + CVector(0.0f, 0.0f, 0.55f);
+#ifdef GTAVC
+        if (playa->m_pRwClump) {
+            RpHAnimHierarchy* hier = plugin::CallAndReturn<RpHAnimHierarchy*, 0x57F250, RpClump*>(playa->m_pRwClump);
+            if (hier) {
+                int idx = RpHAnimIDGetIndex(hier, 24); // R Hand bone
+                if (idx >= 0) {
+                    if (RwMatrix* mats = RpHAnimHierarchyGetMatrixArray(hier))
+                        handPos = CVector(mats[idx].pos.x, mats[idx].pos.y, mats[idx].pos.z);
+                }
+            }
+        }
+#endif
 
+        CVector aimDir = playa->GetMatrix().up;
         if (isAiming && cam && info) {
             CVector src, dst;
             TheCamera.Find3rdPersonCamTargetVector(info->m_fRange, cam->m_vecSource, src, dst);
@@ -849,7 +1011,7 @@ public:
             );
             CWorld::pIgnoreEntity = nullptr;
             CVector targetPt = hit ? colPoint.m_vecPoint : dst;
-            aimDir = targetPt - firePos;
+            aimDir = targetPt - handPos;
         }
 
         if (aimDir.Magnitude() < 0.001f)
@@ -866,7 +1028,15 @@ public:
             cam->m_vecUp = CrossProduct(right, aimDir);
         }
 
-        return firePos + aimDir * 0.9f;
+        CVector muzzleTip = handPos + aimDir * 0.65f + CVector(0.0f, 0.0f, 0.10f);
+        CVector rearExhaust = handPos - aimDir * 0.55f + CVector(0.0f, 0.0f, 0.05f);
+        if (outMuzzleTip)
+            *outMuzzleTip = muzzleTip;
+        if (outRearExhaust)
+            *outRearExhaust = rearExhaust;
+
+        // FireProjectile adds 1.0 * cam->m_vecFront to firePos, so offset back cleanly to spawn near muzzleTip.
+        return muzzleTip - aimDir * 0.65f;
     }
 
     static void FireThirdPersonRPG(CPlayerPed* playa) {
@@ -885,12 +1055,24 @@ public:
         CVector oldFront = cam->m_vecFront;
         CVector oldUp = cam->m_vecUp;
 
-        CVector firePos = SetThirdPersonRPGCamVectors(playa, cam);
-        weapon.Fire(playa, &firePos);
+        CVector muzzleTip, rearExhaust;
+        CVector firePos = SetThirdPersonRPGCamVectors(playa, cam, &muzzleTip, &rearExhaust);
+        CVector aimDir = cam->m_vecFront;
+        bool fired = weapon.Fire(playa, &firePos);
 
         cam->m_nCamMode = oldMode;
         cam->m_vecFront = oldFront;
         cam->m_vecUp = oldUp;
+
+        if (fired) {
+            rpgRecoilPitch = DegToRad(14.0f);
+            TheCamera.CamShake(0.22f, muzzleTip.x, muzzleTip.y, muzzleTip.z);
+#ifdef GTAVC
+            CParticle::AddParticle(PARTICLE_GUNFLASH, muzzleTip, aimDir * 0.15f, nullptr, 0.45f, 0, 0, 0, 0);
+            CParticle::AddParticle(PARTICLE_GUNSMOKE2, muzzleTip, aimDir * 0.2f, nullptr, 0.35f, 0, 0, 0, 0);
+            CParticle::AddParticle(PARTICLE_EXHAUST_FUMES, rearExhaust, aimDir * -0.25f, nullptr, 0.45f, 0, 0, 0, 0);
+#endif
+        }
     }
 
     static bool IsAbleToAim(CPed* ped) {
@@ -917,7 +1099,7 @@ public:
             case PEDSTATE_ATTACK:
             case PEDSTATE_FIGHT:
             case PEDSTATE_AIMGUN:
-                return m != PEDMOVE_SPRINT && ped->IsPedInControl()
+                return (m != PEDMOVE_SPRINT || (settings.moveWhileAiming && settings.sprintWhileAiming)) && ped->IsPedInControl()
 #ifdef GTAVC
                     && (!ped->bIsDucking || info->m_bCrouchFire)
 #endif
@@ -1522,10 +1704,12 @@ public:
             playa->m_fMoveSpeed = 0.0f;
         }
 
-        //if (playa->m_nFlags.bIsTouchingWater && mod_Buoyancy.m_fWaterlevel > playa->GetPosition().z &&
-        //    Magnitude2d(playa->m_vecMoveSpeed) < 0.01f && playa->m_ePedState != PEDSTATE_DEAD && playa->m_ePedState != PEDSTATE_WASTED) {
-        //    RotatePlayer(playa, front, true);
-        //}
+        if (rpgRecoilPitch > 0.001f) {
+            rpgRecoilPitch = std::max(0.0f, rpgRecoilPitch - DegToRad(45.0f) * (CTimer::ms_fTimeStep / 50.0f));
+        }
+        else {
+            rpgRecoilPitch = 0.0f;
+        }
 
         isAiming = false;
         ignoreRotation = false;
@@ -1570,7 +1754,8 @@ public:
         (!playa->bIsDucking || CanDuckWithThisWeapon(weaponType)) &&
 #endif
             pad->GetTarget() && (TheCamera.GetLookDirection() != 0) && IsWeaponPossiblyCompatible(playa) && (mode == MODE_FOLLOW_PED || mode == MODE_AIMWEAPON)
-            && currentWeapon.HasWeaponAmmoToBeUsed() && !pad->JumpJustDown() && !pad->GetSprint()) {
+            && currentWeapon.HasWeaponAmmoToBeUsed() && !pad->JumpJustDown() &&
+            (!pad->GetSprint() || (settings.moveWhileAiming && settings.sprintWhileAiming))) {
             isAiming = true;
             if (mode != MODE_AIMWEAPON && playa->IsPedInControl() && TheCamera.m_nTransitionState == 0) {
                 TheCamera.TakeControl(FindPlayerPed(), MODE_AIMWEAPON, 1, 0);
@@ -1637,9 +1822,14 @@ public:
             if (settings.storiesPointingArm && info->m_bCanAimWithArm)
                 playa->m_fFPSMoveHeading -= DegToRad(8.0f);
 
+            const bool isThirdPersonRPG = (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER);
+
             float torsoPitch = 0.0f;
             if (!info->m_bCanAimWithArm || playa->bIsDucking) {
                 torsoPitch = playa->m_fFPSMoveHeading;
+            }
+            if (isThirdPersonRPG) {
+                torsoPitch = clamp(torsoPitch + rpgRecoilPitch, -DegToRad(50.0f), DegToRad(55.0f));
             }
 
             if (!settings.moveWhileAiming && playa->m_vecMoveSpeed.Magnitude() < 0.01f)
@@ -1648,8 +1838,6 @@ public:
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sHead, playa->m_PedIK.m_sHead.m_fYaw, 0.0f, playa->m_PedIK.ms_headInfo);
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, torsoPitch, playa->m_PedIK.ms_torsoInfo);
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sLowerArm, 0.0f, playa->m_fFPSMoveHeading, playa->m_PedIK.ms_lowerArmInfo);
-
-            const bool isThirdPersonRPG = (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER);
 
 #ifdef GTA3
             CAnimBlendAssociation* anim = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, info->m_nAnimToPlay);
@@ -1771,6 +1959,10 @@ public:
             }
 
             restoreAimCam();
+
+            if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER && rpgRecoilPitch > 0.001f) {
+                playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, rpgRecoilPitch, playa->m_PedIK.ms_torsoInfo);
+            }
         }
 
         if (playa->m_ePedState == PEDSTATE_ATTACK && IsAbleToAim(playa) && ((IsTypeTwoHanded(playa) && !IsTypeMelee(playa) && mode == MODE_FOLLOW_PED))) {

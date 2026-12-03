@@ -72,6 +72,7 @@ void CCamNew::ResetCarCamState() {
     carCamSmoothedDist = 0.0f;
     prevCarTarget = nullptr;
     wasCarCamLookingAround = false;
+    tankManualTurretTimer = 0.0f;
 }
 
 static float NormalizeAngle(float angle) {
@@ -539,6 +540,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
     bool isHeli = (car->m_nVehicleClass == VEHICLE_HELI);
     bool isPlane = false;
 #ifdef GTAVC
+    const bool isTank = (car->m_nModelIndex == 162);
     isBike = (car->m_nVehicleClass == VEHICLE_BIKE);
     if (car->m_pHandlingData) {
         if (car->m_pHandlingData->uFlags & 0x20000)
@@ -547,6 +549,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
             isPlane = true;
     }
 #else
+    const bool isTank = (car->m_nModelIndex == 122);
     if (car->m_nModelIndex == 126) // Dodo
         isPlane = true;
 #endif
@@ -670,12 +673,17 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
             cam->m_fHorizontalAngle += betaOffset;
             cam->m_fVerticalAngle += alphaOffset;
             cam->m_bRotating = false;
-            carCamManualTimer = 1500.0f;
+            carCamManualTimer = 2200.0f;
         }
         else if (carCamManualTimer > 0.0f) {
             carCamManualTimer -= CTimer::ms_fTimeStep * (1000.0f / 50.0f);
             if (carCamManualTimer < 0.0f)
                 carCamManualTimer = 0.0f;
+        }
+
+        if (isTank && settings.tankTurretFollowCamera && pad->GetCarGunFired()) {
+            if (carCamManualTimer < 1500.0f)
+                carCamManualTimer = 1500.0f;
         }
     }
 
@@ -708,7 +716,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         renderVerAngle = -DegToRad(8.0f);
     }
     else {
-        // Smoothly re-center behind the vehicle while driving when free look is idle.
+        // Gently re-center behind the vehicle while driving at GTA SA pace when free look is idle.
         float forwardSpeed = DotProduct(car->m_vecMoveSpeed, fwd);
         if (!manualInput && carCamManualTimer <= 0.0f && forwardSpeed > 0.02f) {
             float alignTarget = vehicleHeading;
@@ -719,15 +727,54 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
                     alignTarget = velAngle;
             }
             float delta = NormalizeAngle(alignTarget - cam->m_fHorizontalAngle);
-            float centerRate = std::min(1.0f, (0.04f + clamp(forwardSpeed, 0.0f, 0.8f) * 0.09f) * CTimer::ms_fTimeStep);
+            float speedFactor = clamp((forwardSpeed - 0.03f) / 0.65f, 0.0f, 1.0f);
+            float centerRate = std::min(0.05f, (0.008f + speedFactor * 0.022f) * CTimer::ms_fTimeStep);
             cam->m_fHorizontalAngle += delta * centerRate;
-            interpF(cam->m_fVerticalAngle, idealPitch, std::min(1.0f, 0.05f * CTimer::ms_fTimeStep));
+            interpF(cam->m_fVerticalAngle, idealPitch, std::min(0.035f, 0.015f * CTimer::ms_fTimeStep));
         }
 
         cam->m_fHorizontalAngle = NormalizeAngle(cam->m_fHorizontalAngle);
         cam->m_fVerticalAngle = clamp(cam->m_fVerticalAngle, -DegToRad(65.0f), DegToRad(35.0f));
         renderHorAngle = cam->m_fHorizontalAngle;
         renderVerAngle = cam->m_fVerticalAngle;
+    }
+
+    // Rotate Rhino tank turret smoothly 360 deg toward the free camera (never during Look Left/Right/Behind).
+    if (isTank && settings.tankTurretFollowCamera && !pad->DisablePlayerControls) {
+        bool manualTurret = usingController
+            ? (pad->NewState.DPadLeft != 0 || pad->NewState.DPadRight != 0)
+            : (pad->GetCarGunLeftRight() != 0);
+        if (manualTurret) {
+            tankManualTurretTimer = 1200.0f;
+        }
+        else if (tankManualTurretTimer > 0.0f) {
+            tankManualTurretTimer -= CTimer::ms_fTimeStep * (1000.0f / 50.0f);
+            if (tankManualTurretTimer < 0.0f)
+                tankManualTurretTimer = 0.0f;
+        }
+
+        if (!lookingAround && tankManualTurretTimer <= 0.0f) {
+            CAutomobile* tank = static_cast<CAutomobile*>(car);
+#ifdef GTAVC
+            float& turretAngle = *reinterpret_cast<float*>(&tank->fSpecialWepRotH);
+#else
+            float& turretAngle = tank->m_fCarGunLR;
+#endif
+            CVector desiredWorldDir(cosf(cam->m_fHorizontalAngle), sinf(cam->m_fHorizontalAngle), 0.0f);
+            float localX = DotProduct(desiredWorldDir, mat.right);
+            float localY = DotProduct(desiredWorldDir, mat.up);
+            float desiredRelAngle = atan2f(-localX, localY);
+            if (desiredRelAngle < 0.0f)
+                desiredRelAngle += 2.0f * static_cast<float>(M_PI);
+
+            float diff = NormalizeAngle(desiredRelAngle - turretAngle);
+            float maxStep = 0.045f * CTimer::ms_fTimeStep;
+            turretAngle += clamp(diff, -maxStep, maxStep);
+            while (turretAngle < 0.0f)
+                turretAngle += 2.0f * static_cast<float>(M_PI);
+            while (turretAngle >= 2.0f * static_cast<float>(M_PI))
+                turretAngle -= 2.0f * static_cast<float>(M_PI);
+        }
     }
 
     cam->m_vecFront = CVector(cosf(renderVerAngle) * cosf(renderHorAngle), cosf(renderVerAngle) * sinf(renderHorAngle), sinf(renderVerAngle));
