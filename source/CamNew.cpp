@@ -68,7 +68,6 @@ void CCamNew::ResetCarCamState() {
     carCamManualTimer = 0.0f;
     carCamSmoothedDist = 0.0f;
     prevCarTarget = nullptr;
-    wasCarCamLookingAround = false;
     tankManualTurretTimer = 0.0f;
 }
 
@@ -587,6 +586,13 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
 
     float zoomExtra = clamp(TheCamera.m_fCarZoomValueSmooth * 0.75f, 0.0f, 3.5f);
     float desiredDist = baseDist + zoomExtra;
+#ifdef GTAVC
+    cam->m_fCA_MIN_DISTANCE = desiredDist;
+    cam->m_fCA_MAX_DISTANCE = desiredDist;
+#else
+    cam->m_fCaMinDistance = desiredDist;
+    cam->m_fCaMaxDistance = desiredDist;
+#endif
 
     targetCoords = target;
     targetCoords.z += targetZOffset;
@@ -597,7 +603,6 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         cam->m_bResetStatics = false;
         carCamManualTimer = 0.0f;
         carCamSmoothedDist = desiredDist;
-        wasCarCamLookingAround = false;
         prevCarTarget = cam->m_pCamTargetEntity;
     }
 
@@ -617,23 +622,8 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
     bool lookRight = !pad->DisablePlayerControls && !lookBehind && pad->GetLookRight();
     bool lookingAround = lookBehind || lookLeft || lookRight;
 
-    cam->m_bLookingBehind = lookBehind;
-    cam->m_bLookingLeft = lookLeft;
-    cam->m_bLookingRight = lookRight;
-#ifdef GTAVC
-    cam->DirectionWasLooking = lookBehind ? 0 : (lookLeft ? 1 : (lookRight ? 2 : 3));
-#else
-    cam->m_nDirectionWasLooking = lookBehind ? 0 : (lookLeft ? 1 : (lookRight ? 2 : 3));
-#endif
-
     bool manualInput = false;
     if (!lookingAround && !pad->DisablePlayerControls) {
-        if (wasCarCamLookingAround) {
-            cam->m_fHorizontalAngle = vehicleHeading;
-            cam->m_fVerticalAngle = idealPitch;
-            carCamManualTimer = 0.0f;
-        }
-
         float lookLeftRight = 0.0f;
         float lookUpDown = 0.0f;
         float betaOffset = 0.0f;
@@ -685,8 +675,6 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         }
     }
 
-    wasCarCamLookingAround = lookingAround;
-
     if (TheCamera.m_bCamDirectlyBehind) {
         cam->m_fHorizontalAngle = vehicleHeading;
         cam->m_fVerticalAngle = idealPitch;
@@ -701,19 +689,7 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
         TheCamera.m_bCamDirectlyInFront = false;
     }
 
-    float renderHorAngle = cam->m_fHorizontalAngle;
-    float renderVerAngle = cam->m_fVerticalAngle;
-
-    if (lookingAround) {
-        if (lookBehind)
-            renderHorAngle = vehicleHeading + static_cast<float>(M_PI);
-        else if (lookLeft)
-            renderHorAngle = vehicleHeading + static_cast<float>(M_PI_2);
-        else if (lookRight)
-            renderHorAngle = vehicleHeading - static_cast<float>(M_PI_2);
-        renderVerAngle = -DegToRad(8.0f);
-    }
-    else {
+    if (!lookingAround) {
         // Gently re-center behind the vehicle while driving at GTA SA pace when free look is idle.
         float forwardSpeed = DotProduct(car->m_vecMoveSpeed, fwd);
         if (!manualInput && carCamManualTimer <= 0.0f && forwardSpeed > 0.02f) {
@@ -733,9 +709,10 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
 
         cam->m_fHorizontalAngle = NormalizeAngle(cam->m_fHorizontalAngle);
         cam->m_fVerticalAngle = clamp(cam->m_fVerticalAngle, -DegToRad(65.0f), DegToRad(35.0f));
-        renderHorAngle = cam->m_fHorizontalAngle;
-        renderVerAngle = cam->m_fVerticalAngle;
     }
+
+    float renderHorAngle = cam->m_fHorizontalAngle;
+    float renderVerAngle = lookingAround ? idealPitch : cam->m_fVerticalAngle;
 
     // Rotate Rhino tank turret & Fire Truck water cannon smoothly toward the free camera (never during Look Left/Right/Behind).
     if ((isTank || isFireTruck) && settings.tankTurretFollowCamera && !pad->DisablePlayerControls) {
@@ -797,41 +774,46 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
     cam->m_vecSource = targetCoords - cam->m_vecFront * desiredDist;
     cam->m_vecSourceBeforeLookBehind = targetCoords + cam->m_vecFront;
 
-    // Keep vehicle camera above water surface.
-    float waterZ = 0.0f;
+    if (!lookingAround) {
+        // Keep vehicle camera above water surface.
+        float waterZ = 0.0f;
 #ifdef GTAVC
-    bool hasWater = plugin::CallAndReturn<bool, 0x5C2BE0, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
+        bool hasWater = plugin::CallAndReturn<bool, 0x5C2BE0, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
 #else
-    bool hasWater = plugin::CallAndReturn<bool, 0x555440, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
+        bool hasWater = plugin::CallAndReturn<bool, 0x555440, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
 #endif
-    if (hasWater && cam->m_vecSource.z < waterZ + 0.6f)
-        cam->m_vecSource.z = waterZ + 0.6f;
+        if (hasWater && cam->m_vecSource.z < waterZ + 0.6f)
+            cam->m_vecSource.z = waterZ + 0.6f;
 
-    // Collision avoidance along ray from target to desired camera position.
-    CColPoint colPoint = {};
-    CEntity* hitEntity = nullptr;
-    CWorld::pIgnoreEntity = car;
-    if (CWorld::ProcessLineOfSight(targetCoords, cam->m_vecSource, colPoint, hitEntity, true, true, false, true, false, false, false
+        // Collision avoidance along ray from target to desired camera position.
+        CColPoint colPoint = {};
+        CEntity* hitEntity = nullptr;
+        CWorld::pIgnoreEntity = car;
+        if (CWorld::ProcessLineOfSight(targetCoords, cam->m_vecSource, colPoint, hitEntity, true, true, false, true, false, false, false
 #ifdef GTAVC
-        , false
+            , false
 #endif
-    )) {
-        cam->m_vecSource = colPoint.m_vecPoint;
-    }
-    CWorld::pIgnoreEntity = nullptr;
+        )) {
+            cam->m_vecSource = colPoint.m_vecPoint;
+        }
+        CWorld::pIgnoreEntity = nullptr;
 
-    float actualDist = (targetCoords - cam->m_vecSource).Magnitude();
-    if (carCamSmoothedDist <= 0.0f || actualDist < carCamSmoothedDist || lookingAround) {
-        carCamSmoothedDist = actualDist;
+        float actualDist = (targetCoords - cam->m_vecSource).Magnitude();
+        if (carCamSmoothedDist <= 0.0f || actualDist < carCamSmoothedDist) {
+            carCamSmoothedDist = actualDist;
+        }
+        else {
+            float t = std::min(1.0f, 0.14f * CTimer::ms_fTimeStep);
+            interpF(carCamSmoothedDist, actualDist, t);
+            if (actualDist > 0.01f) {
+                CVector dirFromTarget = (cam->m_vecSource - targetCoords);
+                dirFromTarget *= (carCamSmoothedDist / actualDist);
+                cam->m_vecSource = targetCoords + dirFromTarget;
+            }
+        }
     }
     else {
-        float t = std::min(1.0f, 0.14f * CTimer::ms_fTimeStep);
-        interpF(carCamSmoothedDist, actualDist, t);
-        if (actualDist > 0.01f) {
-            CVector dirFromTarget = (cam->m_vecSource - targetCoords);
-            dirFromTarget *= (carCamSmoothedDist / actualDist);
-            cam->m_vecSource = targetCoords + dirFromTarget;
-        }
+        carCamSmoothedDist = desiredDist;
     }
 
     RwCameraSetNearClipPlane(Scene.m_pCamera, std::min(0.9f, std::max(0.1f, carCamSmoothedDist - 0.35f)));
