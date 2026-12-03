@@ -799,54 +799,35 @@ public:
     }
 
 #ifdef GTAVC
-    static RtQuat QuatMul(const RtQuat& a, const RtQuat& b) {
-        RtQuat r;
-        r.imag.x = a.real * b.imag.x + a.imag.x * b.real + a.imag.y * b.imag.z - a.imag.z * b.imag.y;
-        r.imag.y = a.real * b.imag.y - a.imag.x * b.imag.z + a.imag.y * b.real + a.imag.z * b.imag.x;
-        r.imag.z = a.real * b.imag.z + a.imag.x * b.imag.y - a.imag.y * b.imag.x + a.imag.z * b.real;
-        r.real = a.real * b.real - a.imag.x * b.imag.x - a.imag.y * b.imag.y - a.imag.z * b.imag.z;
-        return r;
-    }
+    static bool GetWeaponExpectedRootYaw(CPed* ped, eWeaponType weaponType, float& outYaw) {
+        CAnimBlendAssociation* fireAnim = RpAnimBlendClumpGetAssociation(ped->m_pRwClump, ANIM_UNARMED_PUNCHR);
+        float t30 = fireAnim ? clamp(fireAnim->m_fCurrentTime / 0.30f, 0.0f, 1.0f) : 1.0f;
+        float t35 = fireAnim ? clamp(fireAnim->m_fCurrentTime / 0.35f, 0.0f, 1.0f) : 1.0f;
 
-    static RtQuat QuatConj(const RtQuat& q) {
-        RtQuat r;
-        r.imag.x = -q.imag.x;
-        r.imag.y = -q.imag.y;
-        r.imag.z = -q.imag.z;
-        r.real = q.real;
-        return r;
-    }
-
-    static RtQuat QuatNormalize(const RtQuat& q) {
-        float mag = sqrtf(q.imag.x * q.imag.x + q.imag.y * q.imag.y + q.imag.z * q.imag.z + q.real * q.real);
-        if (mag < 0.0001f)
-            return { { 0.0f, 0.0f, 0.0f }, 1.0f };
-        float inv = 1.0f / mag;
-        return { { q.imag.x * inv, q.imag.y * inv, q.imag.z * inv }, q.real * inv };
-    }
-
-    static bool GetWeaponExpectedRootYaw(eWeaponType weaponType, float& outYaw) {
         switch (weaponType) {
-            case WEAPONTYPE_FLAMETHROWER:
-            case WEAPONTYPE_MINIGUN:
-                outYaw = -0.630f; // FLAME_fire Root yaw (-36.1 deg)
-                return true;
-            case WEAPONTYPE_UZI:
-            case WEAPONTYPE_MP5:
-            case WEAPONTYPE_PISTOL:
-            case WEAPONTYPE_TEC9:
-            case WEAPONTYPE_SILENCED_INGRAM:
-                outYaw = -1.143f; // UZI_fire / IDLE_stance Root yaw (-65.5 deg)
-                return true;
             case WEAPONTYPE_M4:
             case WEAPONTYPE_RUGER:
             case WEAPONTYPE_SHOTGUN:
+            case WEAPONTYPE_UZI:
+            case WEAPONTYPE_MP5:
+            case WEAPONTYPE_M60:
+                outYaw = DegToRad(65.5f + (24.0f - 65.5f) * t30);
+                return true;
             case WEAPONTYPE_SPAS12_SHOTGUN:
             case WEAPONTYPE_STUBBY_SHOTGUN:
+                outYaw = DegToRad(65.5f + (37.1f - 65.5f) * t35);
+                return true;
+            case WEAPONTYPE_FLAMETHROWER:
+            case WEAPONTYPE_MINIGUN:
+                outYaw = DegToRad(61.5f);
+                return true;
             case WEAPONTYPE_PYTHON:
-            case WEAPONTYPE_M60:
-            case WEAPONTYPE_ROCKETLAUNCHER:
-                outYaw = -1.215f; // RIFLE_fire / python_fire / shotgun_fire Root yaw (-69.6 deg)
+                outYaw = DegToRad(69.1f + (89.8f - 69.1f) * t30);
+                return true;
+            case WEAPONTYPE_PISTOL:
+            case WEAPONTYPE_TEC9:
+            case WEAPONTYPE_SILENCED_INGRAM:
+                outYaw = DegToRad(65.5f);
                 return true;
             default:
                 return false;
@@ -863,7 +844,7 @@ public:
 
         const eWeaponType weaponType = ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType;
         float expectedRootYaw = 0.0f;
-        if (!GetWeaponExpectedRootYaw(weaponType, expectedRootYaw))
+        if (!GetWeaponExpectedRootYaw(ped, weaponType, expectedRootYaw))
             return;
 
         RwInt32 clumpOffset = *reinterpret_cast<RwInt32*>(0x978798);
@@ -872,38 +853,31 @@ public:
             return;
 
         AnimBlendFrameData* rootFrame = nullptr;
-        AnimBlendFrameData* pelvisFrame = nullptr;
-        AnimBlendFrameData* spineFrame = nullptr;
+        AnimBlendFrameData* spine1Frame = nullptr;
 
         for (int i = 0; i < clumpData->m_nNumFrames; ++i) {
             unsigned int boneId = clumpData->m_pFrames[i].m_nNodeId;
             if (boneId == 0)
                 rootFrame = &clumpData->m_pFrames[i];
-            else if (boneId == 1)
-                pelvisFrame = &clumpData->m_pFrames[i];
-            else if (boneId == 2)
-                spineFrame = &clumpData->m_pFrames[i];
+            else if (boneId == 3)
+                spine1Frame = &clumpData->m_pFrames[i];
         }
 
-        if (!rootFrame || !pelvisFrame || !spineFrame ||
-            !rootFrame->m_pFrame || !pelvisFrame->m_pFrame || !spineFrame->m_pFrame)
+        if (!rootFrame || !spine1Frame || !rootFrame->m_pFrame || !spine1Frame->m_pFrame)
             return;
 
         const RtQuat qRoot = *reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(rootFrame->m_pFrame) + 0x08);
-        const RtQuat qPelvis = *reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(pelvisFrame->m_pFrame) + 0x08);
-        RtQuat* qSpine = reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(spineFrame->m_pFrame) + 0x08);
+        RtQuat* qSpine1 = reinterpret_cast<RtQuat*>(reinterpret_cast<char*>(spine1Frame->m_pFrame) + 0x08);
 
         float currRootYaw = 2.0f * atan2f(qRoot.imag.z, qRoot.real);
         float yawDelta = expectedRootYaw - currRootYaw;
         while (yawDelta >= static_cast<float>(M_PI)) yawDelta -= 2.0f * static_cast<float>(M_PI);
         while (yawDelta < -static_cast<float>(M_PI)) yawDelta += 2.0f * static_cast<float>(M_PI);
+        yawDelta = clamp(yawDelta, -DegToRad(95.0f), DegToRad(95.0f));
 
         if (fabsf(yawDelta) > 0.001f) {
-            float half = yawDelta * 0.5f;
-            RtQuat qYawDiff = { { 0.0f, 0.0f, sinf(half) }, cosf(half) };
-            // Rotate Spine in Pelvis space so Spine * Pelvis * Root preserves standing aim alignment.
-            RtQuat qComp = QuatMul(QuatMul(qPelvis, qYawDiff), QuatConj(qPelvis));
-            *qSpine = QuatNormalize(QuatMul(*qSpine, qComp));
+            static const RwV3d axisYaw = { 1.0f, 0.0f, 0.0f };
+            RtQuatRotate(qSpine1, &axisYaw, RadToDeg(yawDelta), rwCOMBINEPOSTCONCAT);
             lastSpineCompFrame = CTimer::m_FrameCounter;
             ped->UpdateRpHAnim();
         }
