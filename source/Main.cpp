@@ -30,8 +30,6 @@
 
 #include "Settings.h"
 
-#pragma optimize("", off)
-
 static void OnGInputSettingsReload() {
     if (CamNew && pXboxPad) {
         CamNew->padSettings.cbSize = sizeof(GINPUT_PAD_SETTINGS);
@@ -465,18 +463,34 @@ public:
             CompensateUpperBodyYaw(ped);
         };
 
-        if (settings.thirdPersonRPG) {
-            auto onProcessWeaponAttack = [](CPed* ped, int, CEntity* target) {
-                if (settings.thirdPersonRPG && ped == FindPlayerPed() &&
-                    ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType == WEAPONTYPE_ROCKETLAUNCHER) {
+        // Player attack hook (free aim 0x534C84/0x534CAB and lock-on 0x534BA8 paths):
+        // fire the 3rd-person RPG, and stand up for weapons that cannot crouch-fire
+        // (SetAttack silently aborts while ducking without bCrouchWhenShooting).
+        auto onProcessWeaponAttack = [](CPed* ped, int, CEntity* target) {
+            if (ped == FindPlayerPed()) {
+                const eWeaponType weaponType = ped->m_aWeapons[ped->m_nCurrentWeapon].m_eWeaponType;
+                if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER) {
+                    if (ped->bIsDucking) {
+                        ped->ClearDuck(true);
+                        ped->bCrouchWhenShooting = false;
+                        wasCrouching = false;
+                    }
                     FireThirdPersonRPG(static_cast<CPlayerPed*>(ped));
                     return;
                 }
-                ped->SetAttack(target);
-            };
-            plugin::patch::RedirectCall(0x534C84, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
-            plugin::patch::RedirectCall(0x534CAB, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
-        }
+
+                CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
+                if (ped->bIsDucking && info && !info->m_bCrouchFire && !IsTypeMelee(ped)) {
+                    ped->ClearDuck(true);
+                    ped->bCrouchWhenShooting = false;
+                    wasCrouching = false;
+                }
+            }
+            ped->SetAttack(target);
+        };
+        plugin::patch::RedirectCall(0x534BA8, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
+        plugin::patch::RedirectCall(0x534C84, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
+        plugin::patch::RedirectCall(0x534CAB, (void(__fastcall*)(CPed*, int, CEntity*))onProcessWeaponAttack);
 #endif
 
 #ifdef GTA3
@@ -1008,7 +1022,13 @@ public:
 #endif
 
         CVector aimDir = playa->GetMatrix().up;
-        if (isAiming && cam && info) {
+        if (isAiming && playa->m_bHasLockOnTarget && playa->m_pPointGunAt) {
+            CVector targetPt = playa->m_pPointGunAt->GetPosition();
+            if (playa->m_pPointGunAt->m_nType == ENTITY_TYPE_PED)
+                targetPt.z += 0.25f;
+            aimDir = targetPt - handPos;
+        }
+        else if (isAiming && cam && info) {
             CVector src, dst;
             TheCamera.Find3rdPersonCamTargetVector(info->m_fRange, cam->m_vecSource, src, dst);
             CColPoint colPoint = {};
@@ -1854,13 +1874,16 @@ public:
 #ifdef GTA3
             CAnimBlendAssociation* anim = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, info->m_nAnimToPlay);
             CAnimBlendAssociation* animRel = NULL;
+            const float animLoopEnd = info->m_fAnimLoopEnd;
 #else
-            CAnimBlendAssociation* anim = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, ANIM_UNARMED_PUNCHR);
+            const bool useCrouchAnim = playa->bIsDucking && playa->bCrouchWhenShooting;
+            CAnimBlendAssociation* anim = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, useCrouchAnim ? ANIM_UNARMED_KICK_FLOOR : ANIM_UNARMED_PUNCHR);
             CAnimBlendAssociation* animRel = RpAnimBlendClumpGetAssociation(playa->m_pRwClump, ANIM_UNARMED_FIGHTPPUNCH);
+            const float animLoopEnd = useCrouchAnim ? info->m_fAnim2LoopEnd : info->m_fAnimLoopEnd;
 #endif
             bool point = true;
 
-            if (anim && anim->m_fCurrentTime < info->m_fAnimLoopEnd) {
+            if (anim && anim->m_fCurrentTime < animLoopEnd) {
                 point = false;
             }
 
