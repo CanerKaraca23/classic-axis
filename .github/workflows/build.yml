@@ -46,7 +46,7 @@ jobs:
         with:
           name: ClassicAxis-Build
           path: |
-            output/asi/ClassicAxisIII.asi
-            output/asi/ClassicAxisVC.asi
+            output/asi/ClassicAxisFixedIII.asi
+            output/asi/ClassicAxisFixedVC.asi
             resources/ClassicAxisIII.ini
             resources/ClassicAxisVC.ini

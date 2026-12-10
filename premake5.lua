@@ -38,10 +38,10 @@ project "classic-axis"
 			"$(PLUGIN_SDK_DIR)/plugin_III/game_III/enums",
             "$(PLUGIN_SDK_DIR)/plugin_III/game_III/rw",
 		}
-		targetname "ClassicAxisIII"
+		targetname "ClassicAxisFixedIII"
 		debugdir "$(GTA_III_DIR)"
 		debugcommand "$(GTA_III_DIR)/gta3.exe"
-		postbuildcommands "if exist \"$(GTA_III_DIR)\\scripts\" copy /y \"$(TargetPath)\" \"$(GTA_III_DIR)\\scripts\\ClassicAxisIII.asi\""
+		postbuildcommands "if exist \"$(GTA_III_DIR)\\scripts\" copy /y \"$(TargetPath)\" \"$(GTA_III_DIR)\\scripts\\ClassicAxisFixedIII.asi\""
 		
 	filter { "configurations:*VC" }	
 		defines { "GTAVC", "PLUGIN_SGV_10EN" }	
@@ -51,10 +51,10 @@ project "classic-axis"
 			"$(PLUGIN_SDK_DIR)/plugin_vc/game_vc/enums",
             "$(PLUGIN_SDK_DIR)/plugin_vc/game_vc/rw",
         }
-		targetname "ClassicAxisVC"
+		targetname "ClassicAxisFixedVC"
 		debugdir "$(GTA_VC_DIR)"
 		debugcommand "$(GTA_VC_DIR)/gta-vc.exe"
-		postbuildcommands "if exist \"$(GTA_VC_DIR)\\scripts\" copy /y \"$(TargetPath)\" \"$(GTA_VC_DIR)\\scripts\\ClassicAxisVC.asi\""
+		postbuildcommands "if exist \"$(GTA_VC_DIR)\\scripts\" copy /y \"$(TargetPath)\" \"$(GTA_VC_DIR)\\scripts\\ClassicAxisFixedVC.asi\""
 	
 	filter { }
 	
