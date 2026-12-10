@@ -5,9 +5,9 @@ Settings settings;
 
 void Settings::Read() {
 #ifdef GTA3
-    plugin::config_file config(PLUGIN_PATH("ClassicAxisIII.ini"));
+    plugin::config_file config(PLUGIN_PATH("ClassicAxisFixedIII.ini"));
 #else
-    plugin::config_file config(PLUGIN_PATH("ClassicAxisVC.ini"));
+    plugin::config_file config(PLUGIN_PATH("ClassicAxisFixedVC.ini"));
 #endif
 
     forceAutoAim = config["ForceAutoAim"].asBool(false);

@@ -30,12 +30,12 @@ Place the DLL file (usually "dinput8.dll") into your GTA directory.
 ### Installing Classic Axis:
 Get the package for the right game:
 - ClassicAxisFixedIII.asi
-- ClassicAxisIII.ini
+- ClassicAxisFixedIII.ini
 
 or 
 
 - ClassicAxisFixedVC.asi
-- ClassicAxisVC.ini
+- ClassicAxisFixedVC.ini
 
 Copy the content of the archive into your GTA directory.
 

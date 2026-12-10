@@ -44,9 +44,9 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: ClassicAxis-Build
+          name: ClassicAxisFixed-Build
           path: |
             output/asi/ClassicAxisFixedIII.asi
             output/asi/ClassicAxisFixedVC.asi
-            resources/ClassicAxisIII.ini
-            resources/ClassicAxisVC.ini
+            resources/ClassicAxisFixedIII.ini
+            resources/ClassicAxisFixedVC.ini
