@@ -142,6 +142,14 @@ public:
             plugin::patch::RedirectCall(0x483B3B, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
             plugin::patch::RedirectCall(0x483B79, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
             plugin::patch::RedirectCall(0x483C3C, (void(__fastcall*)(CCam*, int, CVector const&, float, float, float))process_FollowCar);
+
+            static constexpr float saCarZoomModes[15] = {
+                -1.0f, -0.2f, -3.2f, 0.05f, -2.41f,
+                 1.0f,  1.4f,  0.65f, 1.9f,  6.49f,
+                 6.0f,  6.0f, 15.9f, 15.9f, 15.0f
+            };
+            for (int i = 0; i < 15; i++)
+                plugin::patch::SetFloat(0x68AB70 + i * sizeof(float), saCarZoomModes[i]);
 #endif
         }
 
@@ -380,6 +388,13 @@ public:
                 case MODE_AIMWEAPON:
                     CamNew->Process_AimWeapon(cam, target, targetOrient, 0.0f, 0.0f);
                     break;
+            }
+
+            if (CamNew && cam == &TheCamera.m_asCams[TheCamera.m_nActiveCam] &&
+                cam->m_nCamMode != MODE_CAM_ON_A_STRING &&
+                cam->m_nCamMode != MODE_BEHIND_CAR &&
+                cam->m_nCamMode != MODE_BEHIND_BOAT) {
+                CamNew->carCamPreviousMode = cam->m_nCamMode;
             }
         };
 
@@ -1788,6 +1803,15 @@ public:
         }
 
 #ifdef GTAVC
+        if (playa->bIsDucking && info) {
+            if (info->m_bCrouchFire || IsTypeMelee(playa)) {
+                playa->bCrouchWhenShooting = true;
+            }
+            else {
+                playa->bCrouchWhenShooting = false;
+            }
+        }
+
         if (playa->bIsDucking && !pad->DisablePlayerControls && pad->GetTarget() &&
             !IsTypeMelee(playa) && !IsType1stPerson(playa) && info && !info->m_bCrouchFire) {
             playa->ClearDuck(true);
@@ -1966,17 +1990,16 @@ public:
 
                         if (!assoc || assoc->m_fBlendDelta < 0.0f) {
                             if (playa->bCrouchWhenShooting && playa->bIsDucking) {
-                                assoc = CAnimManager::BlendAnimation(playa->m_pRwClump, groupId, animToPlay2, 4.0f);
+                                assoc = CAnimManager::BlendAnimation(playa->m_pRwClump, groupId, animToPlay2, 8.0f);
                             }
                             else {
                                 assoc = CAnimManager::AddAnimation(playa->m_pRwClump, groupId, animToPlay);
-                            }
-
-                            if (assoc) {
-                                assoc->m_fBlendAmount = 0.0f;
-                                assoc->m_fBlendDelta = 8.0f;
-                                if (settings.moveWhileAiming && !playa->bIsDucking)
-                                    StripLowerBodyNodes(playa, assoc);
+                                if (assoc) {
+                                    assoc->m_fBlendAmount = 0.0f;
+                                    assoc->m_fBlendDelta = 8.0f;
+                                    if (settings.moveWhileAiming && !playa->bIsDucking)
+                                        StripLowerBodyNodes(playa, assoc);
+                                }
                             }
                         }
                     }

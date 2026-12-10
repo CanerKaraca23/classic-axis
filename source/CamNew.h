@@ -35,11 +35,17 @@ public:
     CEntity* prevFollowTarget;
     float smoothedFollowDist;
 
-    float carCamManualTimer;
-    float carCamSmoothedDist;
-    CEntity* prevCarTarget;
-    bool wasCarCamLookingAround;
-    float carCamZoomExtra;
+    CVector carCamHistoryPosOne;
+    CVector carCamHistoryPosTwo;
+    CVector carCamHistoryPosThree;
+    int carCamHistoryPoints;
+    float carCamLastBeta;
+    float carCamLastAlpha;
+    float carCamMouseSteps;
+    float carCamAvgSpeed;
+    bool carCamAlphaCorrected;
+    float carCamBikeHeightMult;
+    int carCamPreviousMode;
     float tankManualTurretTimer;
     GINPUT_PAD_SETTINGS padSettings;
     bool hasPadSettings;

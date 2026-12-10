@@ -66,11 +66,17 @@ void CCamNew::ResetPedCamState() {
 }
 
 void CCamNew::ResetCarCamState() {
-    carCamManualTimer = 0.0f;
-    carCamSmoothedDist = 0.0f;
-    prevCarTarget = nullptr;
-    wasCarCamLookingAround = false;
-    carCamZoomExtra = 0.0f;
+    carCamHistoryPosOne = {};
+    carCamHistoryPosTwo = {};
+    carCamHistoryPosThree = {};
+    carCamHistoryPoints = 0;
+    carCamLastBeta = -9999.0f;
+    carCamLastAlpha = -9999.0f;
+    carCamMouseSteps = 0.0f;
+    carCamAvgSpeed = 0.0f;
+    carCamAlphaCorrected = false;
+    carCamBikeHeightMult = 0.0f;
+    carCamPreviousMode = 0;
     tankManualTurretTimer = 0.0f;
 }
 
@@ -544,6 +550,18 @@ void CCamNew::Process_AvoidCollisions(float length) {
     }
 }
 
+static float VectorHeading(const CVector& v) {
+    return atan2f(-v.x, v.y);
+}
+
+static CVector Multiply3x3Transposed(const CVector& vec, const CMatrix& mat) {
+    return CVector(
+        DotProduct(vec, mat.right),
+        DotProduct(vec, mat.up),
+        DotProduct(vec, mat.at)
+    );
+}
+
 void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float targetOrient) {
     if (activeCam)
         cam = activeCam;
@@ -552,231 +570,629 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
 
     ResetPedCamState();
 
+    constexpr float kDefaultFOV = 70.0f;
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kHalfPi = kPi * 0.5f;
+    constexpr float kTwoPi = kPi * 2.0f;
+    constexpr int kLookingForward = 3;
+
     CVehicle* car = static_cast<CVehicle*>(cam->m_pCamTargetEntity);
     CPad* pad = CPad::GetPad(0);
     const bool usingController = pXboxPad && pXboxPad->HasPadInHands();
+    const float timeStep = CTimer::ms_fTimeStep;
 
-    CMatrix& mat = car->GetMatrix();
-    CVector fwd = mat.up;
-    float vehicleHeading = (fwd.x == 0.0f && fwd.y == 0.0f) ? targetOrient : CGeneral::GetATanOfXY(fwd.x, fwd.y);
-
-    bool isBike = false;
-    bool isBoat = (car->m_nVehicleClass == VEHICLE_BOAT);
-    bool isHeli = (car->m_nVehicleClass == VEHICLE_HELI);
-    bool isPlane = false;
 #ifdef GTAVC
-    const bool isTank = (car->m_nModelIndex == 162);
-    const bool isFireTruck = (car->m_nModelIndex == 137);
-    isBike = (car->m_nVehicleClass == VEHICLE_BIKE);
-    if (car->m_pHandlingData) {
-        if (car->m_pHandlingData->uFlags & 0x20000)
-            isHeli = true;
-        if (car->m_pHandlingData->uFlags & 0x40000)
-            isPlane = true;
-    }
+    const unsigned int handlingFlags = car->m_pHandlingData ? car->m_pHandlingData->uFlags : 0u;
+    const bool isPlane = (handlingFlags & 0x40000) != 0;
+    const bool isHeli = (handlingFlags & 0x20000) != 0 || car->m_nVehicleClass == VEHICLE_HELI;
+    const bool isBike = (handlingFlags & 0x10000) != 0 || car->m_nVehicleClass == VEHICLE_BIKE;
+    const bool isBoat = (car->m_nVehicleClass == VEHICLE_BOAT);
+    const bool isCar = (car->m_nVehicleClass == VEHICLE_AUTOMOBILE) && !isPlane && !isHeli && !isBike;
+    const bool isRemote = (car->m_nState == 10);
+    constexpr int kTank = 162;
+    constexpr int kFireTruck = 137;
+    constexpr int kHydraulics = 142;
+    constexpr int kRcBandit = 171;
+    constexpr int kRcBaron = 194;
+    constexpr int kRcRaider = 195;
+    constexpr int kRcGoblin = 231;
+    const int& dirWasLooking = cam->DirectionWasLooking;
+    float& caMinDist = cam->m_fCA_MIN_DISTANCE;
+    float& caMaxDist = cam->m_fCA_MAX_DISTANCE;
 #else
-    const bool isTank = (car->m_nModelIndex == 122);
-    const bool isFireTruck = (car->m_nModelIndex == 97);
-    if (car->m_nModelIndex == 126) // Dodo
-        isPlane = true;
+    const unsigned int handlingFlags = car->m_pHandlingData ? static_cast<unsigned int>(car->m_pHandlingData->m_nModelFlags) : 0u;
+    const bool isPlane = (car->m_nModelIndex == 126) || (handlingFlags & 0x40000) != 0;
+    const bool isHeli = (handlingFlags & 0x20000) != 0 || car->m_nVehicleClass == VEHICLE_HELI;
+    const bool isBike = (handlingFlags & 0x10000) != 0 || car->m_nVehicleClass == VEHICLE_BIKE;
+    const bool isBoat = (car->m_nVehicleClass == VEHICLE_BOAT);
+    const bool isCar = (car->m_nVehicleClass == VEHICLE_AUTOMOBILE) && !isPlane && !isHeli && !isBike;
+    const bool isRemote = (car->m_nStatus == 10);
+    constexpr int kTank = 122;
+    constexpr int kFireTruck = 97;
+    constexpr int kHydraulics = 135;
+    constexpr int kRcBandit = 131;
+    const int& dirWasLooking = cam->m_nDirectionWasLooking;
+    float& caMinDist = cam->m_fCaMinDistance;
+    float& caMaxDist = cam->m_fCaMaxDistance;
 #endif
 
-    // Compute bounding-box dimensions so trucks/tanks/boats get appropriate framing.
-    float vehLength = 4.2f;
-    float vehHeight = 1.6f;
-    if (CColModel* col = GetVehicleColModelSafe(car)) {
-        CVector size = col->m_boundBox.m_vecMax - col->m_boundBox.m_vecMin;
-        if (size.y > 0.5f)
-            vehLength = size.y;
-        if (size.z > 0.5f)
-            vehHeight = size.z;
-    }
+    CVector targetCoors = target;
+    int camSetArrPos = 0;
 
-    float baseDist = std::max(4.4f, vehLength * 1.15f + 1.0f);
-    float targetZOffset = std::max(0.55f, vehHeight * 0.42f);
-    float idealPitch = -DegToRad(9.0f);
-    float baseFOV = settings.modernCamera ? maxFOVModern : maxFOV;
-
-    if (isBike) {
-        baseDist = std::max(3.7f, vehLength * 1.35f + 0.7f);
-        targetZOffset = 0.65f;
-        idealPitch = -DegToRad(11.0f);
-    }
-    else if (isBoat) {
-        baseDist = std::max(6.0f, vehLength * 1.1f + 1.8f);
-        targetZOffset = std::max(0.8f, vehHeight * 0.45f);
-        idealPitch = -DegToRad(12.0f);
-    }
-    else if (isHeli || isPlane) {
-        baseDist = std::max(7.2f, vehLength * 1.25f + 1.5f);
-        targetZOffset = std::max(0.9f, vehHeight * 0.35f);
-        idealPitch = -DegToRad(12.0f);
-    }
-
-    float targetZoomExtra = 0.0f;
-    if (TheCamera.m_bUseScriptZoomValueCar) {
-        targetZoomExtra = clamp(TheCamera.m_fCarZoomValueScript, 0.0f, 4.0f);
-    }
-    else if (TheCamera.m_fCarZoomIndicator <= 1.5f) {
-        targetZoomExtra = 0.0f;
-    }
-    else if (TheCamera.m_fCarZoomIndicator <= 2.5f) {
-        targetZoomExtra = 1.6f;
-    }
-    else {
-        targetZoomExtra = 3.4f;
-    }
-    bool isNewCar = (cam->m_bResetStatics || prevCarTarget != cam->m_pCamTargetEntity);
-    if (isNewCar)
-        carCamZoomExtra = targetZoomExtra;
-    else
-        interpF(carCamZoomExtra, targetZoomExtra, std::min(1.0f, 0.18f * CTimer::ms_fTimeStep));
-    float desiredDist = baseDist + carCamZoomExtra;
+    const bool canLookSideways = !isHeli
 #ifdef GTAVC
-    cam->m_fCA_MIN_DISTANCE = desiredDist;
-    cam->m_fCA_MAX_DISTANCE = desiredDist;
-#else
-    cam->m_fCaMinDistance = desiredDist;
-    cam->m_fCaMaxDistance = desiredDist;
-#endif
-
-    targetCoords = target;
-    targetCoords.z += targetZOffset;
-
-    if (isNewCar) {
-        cam->m_fHorizontalAngle = vehicleHeading;
-        cam->m_fVerticalAngle = idealPitch;
-        cam->m_bResetStatics = false;
-        carCamManualTimer = 0.0f;
-        carCamSmoothedDist = desiredDist;
-        wasCarCamLookingAround = false;
-        prevCarTarget = cam->m_pCamTargetEntity;
-    }
-
-    // Speed-based FOV boost on land vehicles.
-    float speedMag = car->m_vecMoveSpeed.Magnitude();
-    float targetFOV = baseFOV;
-    if (!isBoat && !isHeli && !isPlane) {
-        float speedNorm = clamp((speedMag - 0.15f) / 0.85f, 0.0f, 1.0f);
-        targetFOV = baseFOV + speedNorm * 14.0f;
-    }
-    if (!(cam->m_fFOV >= 40.0f && cam->m_fFOV <= 100.0f))
-        cam->m_fFOV = baseFOV;
-    interpF(cam->m_fFOV, targetFOV, std::min(1.0f, 0.1f * CTimer::ms_fTimeStep));
-
-    bool canLookSideways = !isHeli
-#ifdef GTAVC
-        && car->m_nModelIndex != 194
+        && car->m_nModelIndex != kRcBaron
 #endif
         ;
-    bool lookBehind = !pad->DisablePlayerControls && pad->GetLookBehindForCar();
-    bool lookLeft = canLookSideways && !pad->DisablePlayerControls && !lookBehind && pad->GetLookLeft();
-    bool lookRight = canLookSideways && !pad->DisablePlayerControls && !lookBehind && pad->GetLookRight();
-    bool lookingAround = lookBehind || lookLeft || lookRight;
+    const bool lookBehindCar = !pad->DisablePlayerControls && pad->GetLookBehindForCar();
+    const bool lookBehindPed = !pad->DisablePlayerControls && pad->GetLookBehindForPed();
+    const bool lookLeft = canLookSideways && !pad->DisablePlayerControls && !lookBehindCar && pad->GetLookLeft();
+    const bool lookRight = canLookSideways && !pad->DisablePlayerControls && !lookBehindCar && pad->GetLookRight();
+    const bool lookingAround = lookBehindCar || lookBehindPed || lookLeft || lookRight;
+    const bool nextDirectionIsForward = !lookingAround && (dirWasLooking == kLookingForward);
 
-    bool manualInput = false;
-    if (!lookingAround && !pad->DisablePlayerControls) {
-        if (wasCarCamLookingAround) {
-            cam->m_fHorizontalAngle = vehicleHeading;
-            cam->m_fVerticalAngle = idealPitch;
-            carCamManualTimer = 0.0f;
-        }
-
-        float lookLeftRight = 0.0f;
-        float lookUpDown = 0.0f;
-        float betaOffset = 0.0f;
-        float alphaOffset = 0.0f;
-
-        if (usingController) {
-            // Read right stick directly (decoupled from D-Pad turret controls).
-            short rx = pad->NewState.RightStickX;
-            short ry = pad->NewState.RightStickY;
-            if (abs(rx) > 4 || abs(ry) > 4) {
-                lookLeftRight = static_cast<float>(-rx);
-                float ySign = (hasPadSettings && padSettings.InvertLook) ? 1.0f : -1.0f;
-                lookUpDown = ySign * static_cast<float>(ry);
-                betaOffset = lookLeftRight * 0.01f * (1.0f / 20.0f) * cam->m_fFOV / 80.0f * CTimer::ms_fTimeStep * settings.rightAnalogStickSensitivityX;
-                alphaOffset = lookUpDown * 0.01f * (0.6f / 20.0f) * cam->m_fFOV / 80.0f * CTimer::ms_fTimeStep * settings.rightAnalogStickSensitivityY;
-                manualInput = true;
-            }
-        }
-        else {
 #ifdef GTAVC
-            const bool mouseSteerDisabled = *(bool*)0x69C610;
+    if (car->m_nModelIndex == kRcBandit || car->m_nModelIndex == kRcBaron)
+        camSetArrPos = 5;
+    else if (car->m_nModelIndex == kRcRaider || car->m_nModelIndex == kRcGoblin)
+        camSetArrPos = 6;
+    else
 #else
-            const bool mouseSteerDisabled = *(bool*)0x60252C;
+    if (car->m_nModelIndex == kRcBandit)
+        camSetArrPos = 5;
+    else
 #endif
-            float mouseX = pad->NewMouseControllerState.x;
-            float mouseY = pad->NewMouseControllerState.y;
-            if (mouseSteerDisabled && (mouseX != 0.0f || mouseY != 0.0f)) {
-                betaOffset = (-1.8f * mouseX) * TheCamera.m_fMouseAccelHorzntal * baseFOV / 80.0f;
-                alphaOffset = (2.8f * mouseY) * TheCamera.m_fMouseAccelVertical * baseFOV / 80.0f;
-                manualInput = true;
+    if (isBoat)
+        camSetArrPos = 4;
+    else if (isBike)
+        camSetArrPos = 1;
+    else if (isPlane)
+        camSetArrPos = 3;
+    else if (isHeli)
+        camSetArrPos = 2;
+
+    static constexpr float kCarCamSet[7][15] = {
+        { 1.3f, 1.0f, 0.4f, 10.0f, 15.0f, 0.5f,  1.0f,  1.0f, 0.85f, 0.2f,  0.075f, 0.05f, 0.8f,  0.785398f,  1.5533431f }, // cars
+        { 1.1f, 1.0f, 0.1f, 10.0f, 11.0f, 0.5f,  1.0f,  1.0f, 0.85f, 0.2f,  0.075f, 0.05f, 0.75f, 0.78539819f, 1.5533431f }, // bike
+        { 1.1f, 1.0f, 0.2f, 10.0f, 15.0f, 0.05f, 0.05f, 0.0f, 0.9f,  0.05f, 0.01f,  0.05f, 1.0f,  0.17453294f, 1.2217305f }, // heli
+        { 1.1f, 3.5f, 0.2f, 10.0f, 25.0f, 0.5f,  1.0f,  1.0f, 0.75f, 0.1f,  0.005f, 0.2f,  1.0f,  1.5533431f, 1.5533431f }, // plane
+        { 1.3f, 1.0f, 0.4f, 10.0f, 15.0f, 0.5f,  1.0f,  0.0f, 0.9f,  0.05f, 0.005f, 0.05f, 1.0f,  0.34906587f, 1.2217305f }, // boat
+        { 1.1f, 1.0f, 0.2f, 10.0f, 5.0f,  0.5f,  1.0f,  1.0f, 0.75f, 0.1f,  0.005f, 0.2f,  1.0f,  0.78539819f, 1.5533431f }, // rc cars
+        { 1.1f, 1.0f, 0.2f, 10.0f, 5.0f,  0.5f,  1.0f,  1.0f, 0.75f, 0.1f,  0.005f, 0.2f,  1.0f,  0.34906587f, 1.2217305f }  // rc heli/planes
+    };
+
+    static constexpr float kZmOneAlphaOffset[5] = { 0.08f, 0.08f, 0.15f, 0.08f, 0.08f };
+    static constexpr float kZmTwoAlphaOffset[5] = { 0.07f, 0.08f, 0.30f, 0.08f, 0.08f };
+    static constexpr float kZmThreeAlphaOffset[5] = { 0.055f, 0.05f, 0.15f, 0.06f, 0.08f };
+
+    const int alphaArrPos = (camSetArrPos > 4 ? (isPlane ? 3 : (isHeli ? 2 : 0)) : camSetArrPos);
+    float zoomModeAlphaOffset = 0.0f;
+
+    if (isHeli && isRemote) {
+        zoomModeAlphaOffset = kZmTwoAlphaOffset[alphaArrPos];
+    }
+    else {
+        switch (static_cast<int>(TheCamera.m_fCarZoomIndicator)) {
+        case 1: zoomModeAlphaOffset = kZmOneAlphaOffset[alphaArrPos]; break;
+        case 2: zoomModeAlphaOffset = kZmTwoAlphaOffset[alphaArrPos]; break;
+        case 3: zoomModeAlphaOffset = kZmThreeAlphaOffset[alphaArrPos]; break;
+        default: break;
+        }
+    }
+
+    float colMaxZ = 0.9f;
+    float colMinZ = -0.7f;
+    float colMaxX = 1.0f;
+    float colMinY = -2.1f;
+    if (CColModel* carCol = GetVehicleColModelSafe(car)) {
+        colMaxZ = carCol->m_boundBox.m_vecMax.z;
+        colMinZ = carCol->m_boundBox.m_vecMin.z;
+        colMaxX = carCol->m_boundBox.m_vecMax.x;
+        colMinY = carCol->m_boundBox.m_vecMin.y;
+    }
+    const float approxCarLength = 2.0f * fabsf(colMinY);
+
+    if (!isBike) {
+        carCamBikeHeightMult = 0.0f;
+    }
+    else {
+#ifdef GTAVC
+        CPed* passenger0 = car->m_passengers[0];
+#else
+        CPed* passenger0 = car->m_apPassengers[0];
+#endif
+        if (passenger0) {
+            if (carCamBikeHeightMult < 1.0f)
+                carCamBikeHeightMult = std::min(1.0f, timeStep * 0.02f + carCamBikeHeightMult);
+        }
+        else if (carCamBikeHeightMult > 0.0f) {
+            carCamBikeHeightMult = std::max(0.0f, carCamBikeHeightMult - timeStep * 0.02f);
+        }
+        colMaxZ += 0.4f * carCamBikeHeightMult;
+    }
+
+    float hackedZoomValue = TheCamera.m_fCarZoomValueSmooth;
+#ifdef GTA3
+    static constexpr float kCarZoomModesIII[15] = {
+        -1.0f, -0.2f, -3.2f, 0.05f, -2.41f,
+         1.0f,  1.4f,  0.65f, 1.9f,  6.49f,
+         6.0f,  6.0f, 15.9f, 15.9f, 15.0f
+    };
+    const int zoomInd = static_cast<int>(TheCamera.m_fCarZoomIndicator);
+    if (zoomInd == 3) {
+        hackedZoomValue = kCarZoomModesIII[alphaArrPos + 2 * 5];
+    }
+    else if (zoomInd == 2) {
+        hackedZoomValue = kCarZoomModesIII[alphaArrPos + 5] +
+            (hackedZoomValue - 1.9f) * (kCarZoomModesIII[alphaArrPos + 10] - kCarZoomModesIII[alphaArrPos + 5]) / (3.9f - 1.9f);
+    }
+    else if (zoomInd == 1) {
+        hackedZoomValue = kCarZoomModesIII[alphaArrPos] +
+            (hackedZoomValue - 0.05f) * (kCarZoomModesIII[alphaArrPos + 5] - kCarZoomModesIII[alphaArrPos]) / (1.9f - 0.05f);
+    }
+    if (hackedZoomValue < kCarZoomModesIII[alphaArrPos])
+        hackedZoomValue = kCarZoomModesIII[alphaArrPos];
+#endif
+
+    float newDistance = hackedZoomValue + kCarCamSet[camSetArrPos][1] + approxCarLength;
+
+#ifdef GTAVC
+    if (car->m_nModelIndex != kRcRaider && car->m_nModelIndex != kRcGoblin) {
+        if (car->m_nModelIndex == kRcBaron)
+            newDistance += 9.5f;
+    }
+    else {
+        newDistance += 6.0f;
+    }
+#endif
+
+    const float minDistForThisCar = approxCarLength * kCarCamSet[camSetArrPos][3];
+
+    if (!isHeli || isRemote) {
+        float radiusToStayOutside = colMaxZ * kCarCamSet[camSetArrPos][0] - kCarCamSet[camSetArrPos][2];
+        if (radiusToStayOutside > 0.0f) {
+            targetCoors.z += radiusToStayOutside;
+            newDistance += radiusToStayOutside;
+            zoomModeAlphaOffset += 0.3f / std::max(0.1f, newDistance) * radiusToStayOutside;
+        }
+    }
+    else {
+        targetCoors += car->GetUp() * (0.6f * colMaxZ);
+    }
+
+#ifdef GTAVC
+    if (car->m_nModelIndex == kRcGoblin)
+        zoomModeAlphaOffset += 0.178997f;
+#endif
+
+    float minDistForVehType = kCarCamSet[camSetArrPos][4];
+    if (static_cast<int>(TheCamera.m_fCarZoomIndicator) == 1 && camSetArrPos < 2)
+        minDistForVehType *= 0.65f;
+
+    const float nextDistance = std::max(newDistance, minDistForVehType);
+    caMaxDist = newDistance;
+    caMinDist = 3.5f;
+
+    if (cam->m_bResetStatics) {
+        cam->m_fFOV = kDefaultFOV;
+#ifdef GTA3
+        if (TheCamera.m_bIdleOn)
+            TheCamera.m_nTimeWeEnteredIdle = CTimer::m_snTimeInMilliseconds;
+#endif
+    }
+    else {
+        if (isCar || isBike) {
+            float fwdSpeed = DotProduct(car->GetForward(), car->m_vecMoveSpeed);
+            if (fwdSpeed > 0.4f)
+                cam->m_fFOV += (fwdSpeed - 0.4f) * timeStep;
+        }
+
+        if (cam->m_fFOV > kDefaultFOV)
+            cam->m_fFOV = powf(0.98f, timeStep) * (cam->m_fFOV - kDefaultFOV) + kDefaultFOV;
+
+        if (cam->m_fFOV < kDefaultFOV)
+            cam->m_fFOV = kDefaultFOV;
+        else if (cam->m_fFOV > kDefaultFOV + 30.0f)
+            cam->m_fFOV = kDefaultFOV + 30.0f;
+    }
+
+    if (lookBehindCar && (dirWasLooking == kLookingForward || !cam->m_bLookingBehind))
+        TheCamera.m_bCamDirectlyInFront = true;
+
+    if (!lookingAround && dirWasLooking != kLookingForward)
+        TheCamera.m_bCamDirectlyBehind = true;
+
+    if (cam->m_bResetStatics || TheCamera.m_bCamDirectlyBehind || TheCamera.m_bCamDirectlyInFront) {
+        cam->m_bResetStatics = false;
+        cam->m_bRotating = false;
+        cam->m_bCollisionChecksOn = true;
+
+#ifdef GTAVC
+        if (!TheCamera.m_bJustCameOutOfGarage) {
+#endif
+            cam->m_fVerticalAngle = 0.0f;
+            cam->m_fHorizontalAngle = VectorHeading(car->GetForward()) - kHalfPi;
+            if (TheCamera.m_bCamDirectlyInFront)
+                cam->m_fHorizontalAngle += kPi;
+#ifdef GTAVC
+        }
+#endif
+
+        cam->m_fBetaSpeed = 0.0f;
+        cam->m_fAlphaSpeed = 0.0f;
+        cam->m_fDistance = 1000.0f;
+
+        cam->m_vecFront.x = -(cosf(cam->m_fHorizontalAngle) * cosf(cam->m_fVerticalAngle));
+        cam->m_vecFront.y = -(sinf(cam->m_fHorizontalAngle) * cosf(cam->m_fVerticalAngle));
+        cam->m_vecFront.z = sinf(cam->m_fVerticalAngle);
+
+        carCamHistoryPosOne = targetCoors - cam->m_vecFront * nextDistance;
+        carCamHistoryPosTwo = targetCoors - cam->m_vecFront * newDistance;
+        carCamHistoryPoints = 0;
+
+        if (!TheCamera.m_bJustCameOutOfGarage)
+            cam->m_fVerticalAngle = -zoomModeAlphaOffset;
+    }
+
+    cam->m_vecFront = targetCoors - carCamHistoryPosOne;
+    if (cam->m_vecFront.MagnitudeSqr() > 0.000001f)
+        cam->m_vecFront.Normalize();
+    else
+        cam->m_vecFront = CVector(1.0f, 0.0f, 0.0f);
+
+    float camRightHeading = VectorHeading(cam->m_vecFront) - kHalfPi;
+    if (camRightHeading < -kPi)
+        camRightHeading += kTwoPi;
+
+    float velocityRightHeading = (car->m_vecMoveSpeed.Magnitude2D() <= 0.02f)
+        ? camRightHeading
+        : (VectorHeading(car->m_vecMoveSpeed) - kHalfPi);
+
+    if (velocityRightHeading < camRightHeading - kPi)
+        velocityRightHeading += kTwoPi;
+    else if (velocityRightHeading > camRightHeading + kPi)
+        velocityRightHeading -= kTwoPi;
+
+    const float v70 = timeStep * kCarCamSet[camSetArrPos][10];
+    const float v153 = timeStep * kCarCamSet[camSetArrPos][11];
+    const float perpSpeed = (car->m_vecMoveSpeed - cam->m_vecFront * DotProduct(car->m_vecMoveSpeed, cam->m_vecFront)).Magnitude();
+    float betaDelta = std::min(1.0f, v70 * perpSpeed) * (velocityRightHeading - camRightHeading);
+    betaDelta = clamp(betaDelta, -v153, v153);
+
+    float targetBeta = camRightHeading + betaDelta;
+    if (targetBeta < cam->m_fHorizontalAngle - kHalfPi)
+        targetBeta += kTwoPi;
+    else if (targetBeta > cam->m_fHorizontalAngle + kPi)
+        targetBeta -= kTwoPi;
+
+    const float carPosChange = (targetCoors - carCamHistoryPosTwo).Magnitude();
+    if (carPosChange < newDistance && newDistance > minDistForThisCar)
+        newDistance = std::max(minDistForThisCar, carPosChange);
+
+    float maxAlphaAllowed = kCarCamSet[camSetArrPos][13];
+
+#ifdef GTAVC
+    const unsigned char carWheelsOnGround = *reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(car) + 0x5C4);
+    const unsigned char bikeWheelsOnGround = isBike ? *reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(car) + 0x4DC) : 0;
+    const float heightAboveRoad = isCar ? *reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(car) + 0x530) : -colMinZ;
+#else
+    const unsigned char carWheelsOnGround = *reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(car) + 0x591);
+    const unsigned char bikeWheelsOnGround = 4;
+    const float heightAboveRoad = isCar ? *reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(car) + 0x50C) : -colMinZ;
+#endif
+
+    if (!isBike || bikeWheelsOnGround > 3) {
+        if (!isHeli && (!isPlane || carWheelsOnGround)) {
+            CVector out = CrossProduct(car->GetForward(), CVector(0.0f, 0.0f, 1.0f));
+            if (out.MagnitudeSqr() > 0.000001f)
+                out.Normalize();
+            CVector v173 = CrossProduct(out, car->GetForward());
+            if (v173.MagnitudeSqr() > 0.000001f)
+                v173.Normalize();
+
+            if (DotProduct(v173, cam->m_vecFront) > 0.0f) {
+                const float carRightHeading = VectorHeading(car->GetForward()) - kHalfPi;
+                const float v88 = asinf(clamp(fabsf(sinf(cam->m_fHorizontalAngle - carRightHeading)), 0.0f, 1.0f));
+                const float safeMinY = std::max(0.1f, -colMinY);
+                float v200;
+                if (v88 <= atan2f(colMaxX, safeMinY))
+                    v200 = (1.5f - colMinY) / std::max(0.01f, cosf(v88));
+                else
+                    v200 = (1.2f + colMaxX) / std::max(0.01f, cosf(std::max(0.0f, kHalfPi - v88)));
+
+                maxAlphaAllowed = cosf(cam->m_fHorizontalAngle - carRightHeading) * atan2f(car->GetForward().z, car->GetForward().Magnitude2D())
+                    + atan2f(targetCoors.z - car->GetPosition().z + heightAboveRoad, v200 * 1.2f);
+                if (isCar && carWheelsOnGround > 1 && fabsf(DotProduct(car->m_vecTurnSpeed, car->GetForward())) < 0.05f) {
+                    maxAlphaAllowed += cosf(cam->m_fHorizontalAngle - carRightHeading + kHalfPi) * atan2f(car->GetRight().z, car->GetRight().Magnitude2D());
+                }
             }
         }
+    }
 
-        if (manualInput) {
-            cam->m_fHorizontalAngle += betaOffset;
-            cam->m_fVerticalAngle += alphaOffset;
-            cam->m_bRotating = false;
-            carCamManualTimer = 2200.0f;
-        }
-        else if (carCamManualTimer > 0.0f) {
-            carCamManualTimer -= CTimer::ms_fTimeStep * (1000.0f / 50.0f);
-            if (carCamManualTimer < 0.0f)
-                carCamManualTimer = 0.0f;
-        }
+    float targetAlpha = asinf(clamp(cam->m_vecFront.z, -1.0f, 1.0f)) - zoomModeAlphaOffset;
+    if (targetAlpha > maxAlphaAllowed)
+        targetAlpha = maxAlphaAllowed;
+    else if (targetAlpha < -kCarCamSet[camSetArrPos][14])
+        targetAlpha = -kCarCamSet[camSetArrPos][14];
 
-        if ((isTank || isFireTruck) && settings.tankTurretFollowCamera && pad->GetCarGunFired()) {
-            if (carCamManualTimer < 1500.0f)
-                carCamManualTimer = 1500.0f;
+    const float maxAlphaBlendAmount = timeStep * kCarCamSet[camSetArrPos][6];
+    float targetAlphaBlendAmount = (1.0f - powf(kCarCamSet[camSetArrPos][5], timeStep)) * (targetAlpha - cam->m_fVerticalAngle);
+    targetAlphaBlendAmount = clamp(targetAlphaBlendAmount, -maxAlphaBlendAmount, maxAlphaBlendAmount);
+
+    // Decoupled right-stick camera control (D-Pad / Num4-5 are reserved for turrets).
+    float stickX = 0.0f;
+    float stickY = 0.0f;
+    if (usingController) {
+        short rx = pad->NewState.RightStickX;
+        short ry = pad->NewState.RightStickY;
+        if (abs(rx) > 4 || abs(ry) > 4) {
+            stickX = -static_cast<float>(rx) * settings.rightAnalogStickSensitivityX;
+            stickY = static_cast<float>(ry) * settings.rightAnalogStickSensitivityY;
+            if (hasPadSettings && padSettings.InvertLook)
+                stickY = -stickY;
+#ifdef GTAVC
+            if (*(bool*)0xA10AF7)
+                stickY = -stickY;
+#endif
+        }
+    }
+    else if (!TheCamera.m_bUseMouse3rdPerson) {
+        stickX = -static_cast<float>(pad->NewState.RightStickX);
+        stickY = static_cast<float>(pad->NewState.RightStickY);
+#ifdef GTAVC
+        if (*(bool*)0xA10AF7)
+            stickY = -stickY;
+#endif
+    }
+
+    const float fovScale = cam->m_fFOV * 0.0125f;
+    float xMovement = fabsf(stickX) * (fovScale * 0.071428575f) * stickX * 0.007f * 0.007f;
+    float yMovement = fabsf(stickY) * (fovScale * 0.042857144f) * stickY * 0.007f * 0.007f;
+
+    bool correctAlpha = true;
+    if (!isCar || car->m_nModelIndex != kHydraulics) {
+        correctAlpha = false;
+    }
+    else {
+        xMovement = 0.0f;
+        yMovement = 0.0f;
+    }
+
+    if (!nextDirectionIsForward) {
+        xMovement = 0.0f;
+        yMovement = 0.0f;
+    }
+
+    if (camSetArrPos == 0) {
+        const short steerUD = pad->GetSteeringUpDown();
+        if (fabsf(static_cast<float>(steerUD)) > 120.0f && car->m_pDriver) {
+#ifdef GTAVC
+            const unsigned int pedObj = *reinterpret_cast<const unsigned int*>(reinterpret_cast<uintptr_t>(car->m_pDriver) + 0x160);
+            constexpr unsigned int kObjLeaveVeh = 16u;
+#else
+            const unsigned int pedObj = *reinterpret_cast<const unsigned int*>(reinterpret_cast<uintptr_t>(car->m_pDriver) + 0x164);
+            constexpr unsigned int kObjLeaveVeh = 13u;
+#endif
+            if (pedObj != kObjLeaveVeh)
+                yMovement += fabsf(static_cast<float>(steerUD)) * (cam->m_fFOV * 0.0125f * 0.042857144f) * static_cast<float>(steerUD) * 0.007f * 0.007f * 0.5f;
         }
     }
 
-    wasCarCamLookingAround = lookingAround;
+    if (yMovement > 0.0f)
+        yMovement *= 0.5f;
 
-    if (TheCamera.m_bCamDirectlyBehind) {
-        cam->m_fHorizontalAngle = vehicleHeading;
-        cam->m_fVerticalAngle = idealPitch;
-        carCamManualTimer = 0.0f;
-        TheCamera.m_bCamDirectlyBehind = false;
+    bool mouseChangesBeta = false;
+    if (TheCamera.m_bUseMouse3rdPerson && !pad->DisablePlayerControls && nextDirectionIsForward) {
+#ifdef GTAVC
+        const bool mouseSteerDisabled = *(bool*)0x69C610;
+#else
+        const bool mouseSteerDisabled = *(bool*)0x60252C;
+#endif
+        const float mouseY = pad->NewMouseControllerState.y * 2.0f;
+        const float mouseX = pad->NewMouseControllerState.x * -2.0f;
+
+        if ((mouseX != 0.0f || mouseY != 0.0f) && mouseSteerDisabled) {
+            yMovement = mouseY * fovScale * TheCamera.m_fMouseAccelHorzntal;
+            xMovement = mouseX * fovScale * TheCamera.m_fMouseAccelHorzntal;
+            cam->m_fBetaSpeed = 0.0f;
+            cam->m_fAlphaSpeed = 0.0f;
+            targetAlpha = cam->m_fVerticalAngle;
+            carCamMouseSteps = 50.0f;
+            mouseChangesBeta = true;
+        }
+        else if (carCamMouseSteps > 0.0f) {
+            cam->m_fBetaSpeed = 0.0f;
+            cam->m_fAlphaSpeed = 0.0f;
+            yMovement = 0.0f;
+            xMovement = 0.0f;
+            targetAlpha = cam->m_fVerticalAngle;
+            carCamMouseSteps = std::max(0.0f, carCamMouseSteps - timeStep);
+            mouseChangesBeta = true;
+        }
     }
 
-    if (TheCamera.m_bCamDirectlyInFront) {
-        cam->m_fHorizontalAngle = vehicleHeading + static_cast<float>(M_PI);
-        cam->m_fVerticalAngle = idealPitch;
-        carCamManualTimer = 0.0f;
-        TheCamera.m_bCamDirectlyInFront = false;
+    if (correctAlpha) {
+        if (carCamPreviousMode != MODE_CAM_ON_A_STRING)
+            carCamAlphaCorrected = false;
+
+        if (!carCamAlphaCorrected && fabsf(zoomModeAlphaOffset + cam->m_fVerticalAngle) > 0.05f)
+            yMovement = (-zoomModeAlphaOffset - cam->m_fVerticalAngle) * 0.05f;
+        else
+            carCamAlphaCorrected = true;
     }
 
-    if (!lookingAround) {
-        // Gently re-center behind the vehicle while driving at GTA SA pace when free look is idle.
-        float forwardSpeed = DotProduct(car->m_vecMoveSpeed, fwd);
-        if (!manualInput && carCamManualTimer <= 0.0f && forwardSpeed > 0.02f) {
-            float alignTarget = vehicleHeading;
-            if (car->m_vecMoveSpeed.Magnitude2D() > 0.08f) {
-                float velAngle = CGeneral::GetATanOfXY(car->m_vecMoveSpeed.x, car->m_vecMoveSpeed.y);
-                float diffToFwd = NormalizeAngle(velAngle - vehicleHeading);
-                if (fabsf(diffToFwd) < DegToRad(65.0f))
-                    alignTarget = velAngle;
+    float alphaSpeedFromStickY = yMovement * kCarCamSet[camSetArrPos][12];
+    const float betaSpeedFromStickX = xMovement * kCarCamSet[camSetArrPos][12];
+    const float maxTurnSpeed = kCarCamSet[camSetArrPos][9];
+    const float angleChangeStep = powf(kCarCamSet[camSetArrPos][8], timeStep);
+    float targetBetaWithStickBlendAmount = betaSpeedFromStickX + (targetBeta - cam->m_fHorizontalAngle) / std::max(timeStep, 1.0f);
+    targetBetaWithStickBlendAmount = clamp(targetBetaWithStickBlendAmount, -maxTurnSpeed, maxTurnSpeed);
+
+    const float angleChangeStepLeft = 1.0f - angleChangeStep;
+    cam->m_fBetaSpeed = targetBetaWithStickBlendAmount * angleChangeStepLeft + angleChangeStep * cam->m_fBetaSpeed;
+    if (fabsf(cam->m_fBetaSpeed) < 0.0001f)
+        cam->m_fBetaSpeed = 0.0f;
+
+    cam->m_fHorizontalAngle += mouseChangesBeta ? betaSpeedFromStickX : (timeStep * cam->m_fBetaSpeed);
+
+    if (TheCamera.m_bJustCameOutOfGarage)
+        cam->m_fHorizontalAngle = CGeneral::GetATanOfXY(cam->m_vecFront.x, cam->m_vecFront.y) + kPi;
+
+    cam->m_fHorizontalAngle = NormalizeAngle(cam->m_fHorizontalAngle);
+
+    if (camSetArrPos <= 1 && targetAlpha < cam->m_fVerticalAngle && carPosChange >= newDistance) {
+        if ((isCar && carWheelsOnGround > 1) || (isBike && bikeWheelsOnGround > 1))
+            alphaSpeedFromStickY += (targetAlpha - cam->m_fVerticalAngle) * 0.075f;
+    }
+
+    cam->m_fAlphaSpeed = angleChangeStepLeft * alphaSpeedFromStickY + angleChangeStep * cam->m_fAlphaSpeed;
+    float maxAlphaSpeed = maxTurnSpeed;
+    if (alphaSpeedFromStickY > 0.0f)
+        maxAlphaSpeed *= 0.5f;
+    cam->m_fAlphaSpeed = clamp(cam->m_fAlphaSpeed, -maxAlphaSpeed, maxAlphaSpeed);
+    if (fabsf(cam->m_fAlphaSpeed) < 0.0001f)
+        cam->m_fAlphaSpeed = 0.0f;
+
+    float alphaWithSpeedAccounted;
+    if (mouseChangesBeta) {
+        alphaWithSpeedAccounted = alphaSpeedFromStickY + targetAlpha;
+        cam->m_fVerticalAngle += alphaSpeedFromStickY;
+    }
+    else {
+        alphaWithSpeedAccounted = timeStep * cam->m_fAlphaSpeed + targetAlpha;
+        cam->m_fVerticalAngle += targetAlphaBlendAmount;
+    }
+
+    const float minAlphaAllowed = -kCarCamSet[camSetArrPos][14];
+    if (cam->m_fVerticalAngle > maxAlphaAllowed) {
+        cam->m_fVerticalAngle = maxAlphaAllowed;
+        cam->m_fAlphaSpeed = 0.0f;
+    }
+    else if (cam->m_fVerticalAngle < minAlphaAllowed) {
+        cam->m_fVerticalAngle = minAlphaAllowed;
+        cam->m_fAlphaSpeed = 0.0f;
+    }
+
+    if (fabsf(carCamLastAlpha - cam->m_fVerticalAngle) < 0.0001f)
+        cam->m_fVerticalAngle = carCamLastAlpha;
+    carCamLastAlpha = cam->m_fVerticalAngle;
+
+    if (fabsf(carCamLastBeta - cam->m_fHorizontalAngle) < 0.0001f)
+        cam->m_fHorizontalAngle = carCamLastBeta;
+    carCamLastBeta = cam->m_fHorizontalAngle;
+
+    cam->m_vecFront.x = -(cosf(cam->m_fHorizontalAngle) * cosf(cam->m_fVerticalAngle));
+    cam->m_vecFront.y = -(sinf(cam->m_fHorizontalAngle) * cosf(cam->m_fVerticalAngle));
+    cam->m_vecFront.z = sinf(cam->m_fVerticalAngle);
+    GetVectorsReadyForRW();
+
+    TheCamera.m_bCamDirectlyBehind = false;
+    TheCamera.m_bCamDirectlyInFront = false;
+
+    cam->m_vecSource = targetCoors - cam->m_vecFront * newDistance;
+    cam->m_vecTargetCoorsForFudgeInter = targetCoors;
+    carCamHistoryPosThree = carCamHistoryPosOne;
+
+    const float historyAlpha = alphaWithSpeedAccounted + zoomModeAlphaOffset;
+    const CVector historyDir(
+        -(cosf(cam->m_fHorizontalAngle) * cosf(historyAlpha)),
+        -(sinf(cam->m_fHorizontalAngle) * cosf(historyAlpha)),
+        sinf(historyAlpha)
+    );
+    carCamHistoryPosOne = targetCoors - historyDir * nextDistance;
+    carCamHistoryPosTwo = targetCoors - historyDir * newDistance;
+
+    if (nextDirectionIsForward) {
+        const float speedDecay = powf(0.99f, timeStep);
+        carCamAvgSpeed = (speedDecay * carCamAvgSpeed) + ((1.0f - speedDecay) * car->m_vecMoveSpeed.Magnitude());
+
+        CColPoint foundCol = {};
+        CEntity* foundEnt = nullptr;
+        CWorld::pIgnoreEntity = cam->m_pCamTargetEntity;
+        if (CWorld::ProcessLineOfSight(targetCoors, cam->m_vecSource, foundCol, foundEnt, true, carCamAvgSpeed < 0.1f, false, true, false, true, false
+#ifdef GTAVC
+            , true
+#endif
+        )) {
+            float obstacleTargetDist = (targetCoors - foundCol.m_vecPoint).Magnitude();
+            const float obstacleCamDist = newDistance - obstacleTargetDist;
+            if (!foundEnt || foundEnt->m_nType != ENTITY_TYPE_PED || obstacleCamDist <= 1.0f) {
+                cam->m_vecSource = foundCol.m_vecPoint;
+                if (obstacleTargetDist < 1.2f)
+                    RwCameraSetNearClipPlane(Scene.m_pCamera, std::max(0.05f, obstacleTargetDist - 0.3f));
             }
-            float delta = NormalizeAngle(alignTarget - cam->m_fHorizontalAngle);
-            float speedFactor = clamp((forwardSpeed - 0.03f) / 0.65f, 0.0f, 1.0f);
-            float centerRate = std::min(0.05f, (0.008f + speedFactor * 0.022f) * CTimer::ms_fTimeStep);
-            cam->m_fHorizontalAngle += delta * centerRate;
-            interpF(cam->m_fVerticalAngle, idealPitch, std::min(0.035f, 0.015f * CTimer::ms_fTimeStep));
+            else {
+                if (!CWorld::ProcessLineOfSight(foundCol.m_vecPoint, cam->m_vecSource, foundCol, foundEnt, true, carCamAvgSpeed < 0.1f, false, true, false, true, false
+#ifdef GTAVC
+                    , true
+#endif
+                )) {
+                    RwCameraSetNearClipPlane(Scene.m_pCamera, std::min(0.9f, obstacleCamDist - 0.35f));
+                }
+                else {
+                    obstacleTargetDist = (targetCoors - foundCol.m_vecPoint).Magnitude();
+                    cam->m_vecSource = foundCol.m_vecPoint;
+                    if (obstacleTargetDist < 1.2f)
+                        RwCameraSetNearClipPlane(Scene.m_pCamera, std::max(0.05f, obstacleTargetDist - 0.3f));
+                }
+            }
         }
+        CWorld::pIgnoreEntity = nullptr;
 
-        cam->m_fHorizontalAngle = NormalizeAngle(cam->m_fHorizontalAngle);
-        cam->m_fVerticalAngle = clamp(cam->m_fVerticalAngle, -DegToRad(60.0f), DegToRad(8.0f));
+        float nearClip = RwCameraGetNearClipPlane(Scene.m_pCamera);
+        float radius = tanf(cam->m_fFOV * 0.017453292f * 0.5f) * GetAspectRatio() * 1.1f;
+
+        for (int i = 0;
+            i <= 5 && CWorld::TestSphereAgainstWorld(cam->m_vecSource + cam->m_vecFront * nearClip, radius * nearClip, nullptr, true, true, false, true, false, false);
+            i++) {
+            const CVector surfaceCamDist = gaTempSphereColPoints[0].m_vecPoint - cam->m_vecSource;
+            const CVector proj = cam->m_vecFront * DotProduct(surfaceCamDist, cam->m_vecFront);
+            float clippedDist = (surfaceCamDist - proj).Magnitude() / std::max(0.001f, radius);
+            clippedDist = clamp(clippedDist, 0.1f, nearClip);
+            if (clippedDist < nearClip)
+                RwCameraSetNearClipPlane(Scene.m_pCamera, clippedDist);
+            if (clippedDist == 0.1f)
+                cam->m_vecSource += (targetCoors - cam->m_vecSource) * 0.3f;
+
+            nearClip = RwCameraGetNearClipPlane(Scene.m_pCamera);
+            radius = tanf(cam->m_fFOV * 0.017453292f * 0.5f) * GetAspectRatio() * 1.1f;
+        }
     }
 
-    float renderHorAngle = cam->m_fHorizontalAngle;
-    float renderVerAngle = lookingAround ? idealPitch : cam->m_fVerticalAngle;
+    TheCamera.m_bCamDirectlyBehind = false;
+    TheCamera.m_bCamDirectlyInFront = false;
 
-    // Rotate Rhino tank turret & Fire Truck water cannon smoothly toward the free camera (never during Look Left/Right/Behind).
-    if ((isTank || isFireTruck) && settings.tankTurretFollowCamera && !pad->DisablePlayerControls) {
-        bool manualTurret = usingController
+    if (camSetArrPos == 5 && cam->m_vecSource.z < 1.0f)
+        cam->m_vecSource.z = 1.0f;
+
+#ifdef GTA3
+    if (cam->m_vecSource.x > 11.0f && cam->m_vecSource.x < 91.0f) {
+        if (cam->m_vecSource.y > -680.0f && cam->m_vecSource.y < -600.0f && cam->m_vecSource.z < 24.4f)
+            cam->m_vecSource.z = 24.4f;
+    }
+#endif
+
+    if (target.z >= -2.0f) {
+        float waterZ = -6000.0f;
+#ifdef GTAVC
+        bool hasWater = plugin::CallAndReturn<bool, 0x5C2BE0, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
+#else
+        bool hasWater = plugin::CallAndReturn<bool, 0x555440, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
+#endif
+        if (hasWater && cam->m_vecSource.z < waterZ + 0.5f)
+            cam->m_vecSource.z = waterZ + 0.5f;
+    }
+
+    cam->m_fDistanceBeforeChanges = newDistance;
+    cam->m_vecFront = targetCoors - cam->m_vecSource;
+    cam->m_vecSourceBeforeLookBehind = targetCoors + cam->m_vecFront;
+    GetVectorsReadyForRW();
+
+    // Rotate Rhino tank turret & Fire Truck water cannon smoothly toward the free camera (paused during Look Left/Right/Behind or manual input).
+    if ((car->m_nModelIndex == kTank || car->m_nModelIndex == kFireTruck) &&
+        settings.tankTurretFollowCamera && !pad->DisablePlayerControls) {
+        const bool isFireTruck = (car->m_nModelIndex == kFireTruck);
+        const bool manualTurret = usingController
             ? (pad->NewState.DPadLeft != 0 || pad->NewState.DPadRight != 0 ||
                (isFireTruck && (pad->NewState.DPadUp != 0 || pad->NewState.DPadDown != 0)))
             : (pad->GetCarGunLeftRight() != 0 || (isFireTruck && pad->GetCarGunUpDown() != 0));
@@ -784,12 +1200,12 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
             tankManualTurretTimer = 1200.0f;
         }
         else if (tankManualTurretTimer > 0.0f) {
-            tankManualTurretTimer -= CTimer::ms_fTimeStep * (1000.0f / 50.0f);
+            tankManualTurretTimer -= timeStep * (1000.0f / 50.0f);
             if (tankManualTurretTimer < 0.0f)
                 tankManualTurretTimer = 0.0f;
         }
 
-        if (!lookingAround && tankManualTurretTimer <= 0.0f) {
+        if (nextDirectionIsForward && tankManualTurretTimer <= 0.0f) {
             CAutomobile* autoVeh = static_cast<CAutomobile*>(car);
 #ifdef GTAVC
             float& turretH = *reinterpret_cast<float*>(&autoVeh->fSpecialWepRotH);
@@ -798,113 +1214,39 @@ void CCamNew::Process_FollowCar(CCam* activeCam, CVector const& target, float ta
             float& turretH = autoVeh->m_fCarGunLR;
             float& turretV = autoVeh->m_fCarGunUD;
 #endif
-            CVector desiredWorldDir(cosf(cam->m_fHorizontalAngle), sinf(cam->m_fHorizontalAngle), 0.0f);
-            float localX = DotProduct(desiredWorldDir, mat.right);
-            float localY = DotProduct(desiredWorldDir, mat.up);
+            const CVector localFront = Multiply3x3Transposed(cam->m_vecFront, car->GetMatrix());
+            if (car->m_nModelIndex == kTank) {
+                if (localFront.Magnitude2D() > 0.001f) {
+                    float desiredRelAngle = atan2f(-localFront.x, localFront.y);
+                    if (desiredRelAngle < 0.0f)
+                        desiredRelAngle += kTwoPi;
 
-            if (isTank) {
-                float desiredRelAngle = atan2f(-localX, localY);
-                if (desiredRelAngle < 0.0f)
-                    desiredRelAngle += 2.0f * static_cast<float>(M_PI);
-
-                float diff = NormalizeAngle(desiredRelAngle - turretH);
-                float maxStep = 0.045f * CTimer::ms_fTimeStep;
-                turretH += clamp(diff, -maxStep, maxStep);
-                while (turretH < 0.0f)
-                    turretH += 2.0f * static_cast<float>(M_PI);
-                while (turretH >= 2.0f * static_cast<float>(M_PI))
-                    turretH -= 2.0f * static_cast<float>(M_PI);
+                    float diff = NormalizeAngle(desiredRelAngle - turretH);
+                    float maxStep = 0.045f * timeStep;
+                    turretH += clamp(diff, -maxStep, maxStep);
+                    while (turretH < 0.0f)
+                        turretH += kTwoPi;
+                    while (turretH >= kTwoPi)
+                        turretH -= kTwoPi;
+                }
             }
             else if (isFireTruck) {
-                // FireTruckControl uses +sin(rotH) and clamps vertical pitch to [0.05f, 0.30f].
-                float desiredH = atan2f(localX, localY);
-                float diffH = NormalizeAngle(desiredH - turretH);
-                float maxStepH = 0.055f * CTimer::ms_fTimeStep;
-                turretH = NormalizeAngle(turretH + clamp(diffH, -maxStepH, maxStepH));
+                if (localFront.Magnitude2D() > 0.001f) {
+                    float desiredH = atan2f(localFront.x, localFront.y);
+                    float diffH = NormalizeAngle(desiredH - turretH);
+                    float maxStepH = 0.055f * timeStep;
+                    turretH = NormalizeAngle(turretH + clamp(diffH, -maxStepH, maxStepH));
+                }
 
-                float desiredV = clamp(cam->m_fVerticalAngle + 0.25f, 0.05f, 0.30f);
+                float desiredV = clamp(atan2f(localFront.z, localFront.Magnitude2D()) + 0.25f, 0.05f, 0.30f);
                 float diffV = desiredV - turretV;
-                float maxStepV = 0.025f * CTimer::ms_fTimeStep;
+                float maxStepV = 0.025f * timeStep;
                 turretV = clamp(turretV + clamp(diffV, -maxStepV, maxStepV), 0.05f, 0.30f);
             }
         }
     }
 
-    cam->m_vecFront = CVector(cosf(renderVerAngle) * cosf(renderHorAngle), cosf(renderVerAngle) * sinf(renderHorAngle), sinf(renderVerAngle));
-    cam->m_vecSource = targetCoords - cam->m_vecFront * desiredDist;
-    cam->m_vecSourceBeforeLookBehind = targetCoords + cam->m_vecFront;
-
-    if (!lookingAround) {
-        // Keep vehicle camera above the vehicle underside and water surface.
-        float minCamZ = car->GetPosition().z - 0.10f;
-        if (cam->m_vecSource.z < minCamZ)
-            cam->m_vecSource.z = minCamZ;
-
-        float waterZ = 0.0f;
-#ifdef GTAVC
-        bool hasWater = plugin::CallAndReturn<bool, 0x5C2BE0, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
-#else
-        bool hasWater = plugin::CallAndReturn<bool, 0x555440, float, float, float, float*>(cam->m_vecSource.x, cam->m_vecSource.y, cam->m_vecSource.z, &waterZ);
-#endif
-        if (hasWater && cam->m_vecSource.z < waterZ + 0.6f)
-            cam->m_vecSource.z = waterZ + 0.6f;
-
-        // Collision avoidance along ray from target to desired camera position.
-        CColPoint colPoint = {};
-        CEntity* hitEntity = nullptr;
-        CWorld::pIgnoreEntity = car;
-        if (CWorld::ProcessLineOfSight(targetCoords, cam->m_vecSource, colPoint, hitEntity, true, true, false, true, false, false, false
-#ifdef GTAVC
-        , false
-#endif
-        )) {
-#ifdef GTAVC
-            const CVector& hitNormal = colPoint.m_vNormal;
-#else
-            const CVector& hitNormal = colPoint.m_vecNormal;
-#endif
-            if (hitNormal.z > 0.65f) {
-                cam->m_vecSource.z = std::max(cam->m_vecSource.z, colPoint.m_vecPoint.z + 0.35f);
-                if (CWorld::ProcessLineOfSight(targetCoords, cam->m_vecSource, colPoint, hitEntity, true, true, false, true, false, false, false
-#ifdef GTAVC
-                    , false
-#endif
-                )) {
-                    cam->m_vecSource = colPoint.m_vecPoint + hitNormal * 0.25f;
-                }
-            }
-            else {
-                cam->m_vecSource = colPoint.m_vecPoint + hitNormal * 0.25f;
-            }
-        }
-        CWorld::pIgnoreEntity = nullptr;
-
-        float actualDist = (targetCoords - cam->m_vecSource).Magnitude();
-        if (carCamSmoothedDist <= 0.0f || actualDist < carCamSmoothedDist) {
-            carCamSmoothedDist = actualDist;
-        }
-        else {
-            float t = std::min(1.0f, 0.14f * CTimer::ms_fTimeStep);
-            interpF(carCamSmoothedDist, actualDist, t);
-            if (actualDist > 0.01f) {
-                CVector dirFromTarget = (cam->m_vecSource - targetCoords);
-                dirFromTarget *= (carCamSmoothedDist / actualDist);
-                cam->m_vecSource = targetCoords + dirFromTarget;
-            }
-        }
-    }
-    else {
-        carCamSmoothedDist = desiredDist;
-    }
-
-    RwCameraSetNearClipPlane(Scene.m_pCamera, std::min(0.9f, std::max(0.1f, carCamSmoothedDist - 0.35f)));
-
-    cam->m_fDistanceBeforeChanges = desiredDist;
-    cam->m_vecTargetCoorsForFudgeInter = targetCoords;
-    cam->m_vecFront = targetCoords - cam->m_vecSource;
-    if (cam->m_vecFront.Magnitude() < 0.001f)
-        cam->m_vecFront = CVector(cosf(renderHorAngle), sinf(renderHorAngle), 0.0f);
-    GetVectorsReadyForRW();
+    carCamPreviousMode = cam->m_nCamMode;
 }
 
 void CCamNew::Process_CrouchOffset(float& offset) {
