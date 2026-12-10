@@ -38,6 +38,8 @@ public:
     float carCamManualTimer;
     float carCamSmoothedDist;
     CEntity* prevCarTarget;
+    bool wasCarCamLookingAround;
+    float carCamZoomExtra;
     float tankManualTurretTimer;
     GINPUT_PAD_SETTINGS padSettings;
     bool hasPadSettings;

@@ -780,44 +780,51 @@ public:
 
 #ifdef GTAVC
     static bool GetWeaponExpectedRootYaw(CPed* ped, eWeaponType weaponType, float& outYaw) {
+        if (weaponType == WEAPONTYPE_ROCKETLAUNCHER) {
+            if (!settings.thirdPersonRPG)
+                return false;
+            outYaw = DegToRad(92.9f); // WALK_rocket Root (+80.5) + Spine (+12.4)
+            return true;
+        }
+
+        CWeaponInfo* info = CWeaponInfo::GetWeaponInfo(weaponType);
+        if (!info)
+            return false;
+
         CAnimBlendAssociation* fireAnim = RpAnimBlendClumpGetAssociation(ped->m_pRwClump, ANIM_UNARMED_PUNCHR);
         float t30 = fireAnim ? clamp(fireAnim->m_fCurrentTime / 0.30f, 0.0f, 1.0f) : 1.0f;
         float t35 = fireAnim ? clamp(fireAnim->m_fCurrentTime / 0.35f, 0.0f, 1.0f) : 1.0f;
 
-        // Expected total (Root Z yaw + Spine X yaw) so standing IDLE_stance (+11.5 deg Spine) and strafes align identically.
-        switch (weaponType) {
-            case WEAPONTYPE_M4:
-            case WEAPONTYPE_RUGER:
-            case WEAPONTYPE_SHOTGUN:
-            case WEAPONTYPE_M60:
+        // Expected total (Root Z yaw + Spine X yaw) matched by animation group so custom MVL weapons also align cleanly.
+        switch (info->m_nAnimToPlay) {
+            case ANIM_GROUP_RIFLE:
+            case ANIM_GROUP_SHOTGUN:
+            case ANIM_GROUP_M60:
                 outYaw = DegToRad(77.0f + (25.8f - 77.0f) * t30);
                 return true;
-            case WEAPONTYPE_UZI:
-            case WEAPONTYPE_MP5:
+            case ANIM_GROUP_UZI:
                 outYaw = DegToRad(77.0f + (23.8f - 77.0f) * t30);
                 return true;
-            case WEAPONTYPE_SPAS12_SHOTGUN:
-            case WEAPONTYPE_STUBBY_SHOTGUN:
+            case ANIM_GROUP_BUDDY:
                 outYaw = DegToRad(77.0f + (38.5f - 77.0f) * t35);
                 return true;
-            case WEAPONTYPE_FLAMETHROWER:
-            case WEAPONTYPE_MINIGUN:
+            case ANIM_GROUP_FLAME:
                 outYaw = DegToRad(62.5f);
                 return true;
-            case WEAPONTYPE_PYTHON:
+            case ANIM_GROUP_PYTHON:
                 outYaw = DegToRad(80.2f + (89.5f - 80.2f) * t30);
                 return true;
-            case WEAPONTYPE_PISTOL:
-            case WEAPONTYPE_TEC9:
-            case WEAPONTYPE_SILENCED_INGRAM:
+            case ANIM_GROUP_COLT45:
+            case ANIM_GROUP_TEC:
                 outYaw = DegToRad(77.0f);
                 return true;
-            case WEAPONTYPE_ROCKETLAUNCHER:
-                if (!settings.thirdPersonRPG)
-                    return false;
-                outYaw = DegToRad(92.9f); // WALK_rocket Root (+80.5) + Spine (+12.4)
-                return true;
             default:
+                if ((info->m_bCanAim || info->m_bCanAimWithArm) && !info->m_bThrow && !info->m_b1stPerson && !IsTypeMelee(ped)) {
+                    outYaw = info->m_bCanAimWithArm
+                        ? DegToRad(77.0f)
+                        : DegToRad(77.0f + (25.8f - 77.0f) * t30);
+                    return true;
+                }
                 return false;
         }
     }
@@ -938,8 +945,7 @@ public:
             return false;
         if (_stricmp(name, "Player") == 0 || _stricmp(name, "Root") == 0 ||
             _stricmp(name, "Pelvis") == 0 || _stricmp(name, "Waist") == 0 ||
-            _stricmp(name, "Spine") == 0 || _stricmp(name, "Swaist") == 0 ||
-            _stricmp(name, "Smid") == 0)
+            _stricmp(name, "Swaist") == 0)
             return true;
         char lower[32] = {};
         for (int i = 0; i < 31 && name[i]; ++i)
@@ -1781,6 +1787,15 @@ public:
             return;
         }
 
+#ifdef GTAVC
+        if (playa->bIsDucking && !pad->DisablePlayerControls && pad->GetTarget() &&
+            !IsTypeMelee(playa) && !IsType1stPerson(playa) && info && !info->m_bCrouchFire) {
+            playa->ClearDuck(true);
+            playa->bCrouchWhenShooting = false;
+            wasCrouching = false;
+        }
+#endif
+
         if (!pad->DisablePlayerControls && IsAbleToAim(playa) &&
 #ifdef GTA3
         (!playa->bIsDucking || CanDuckWithThisWeapon(weaponType)) &&
@@ -1848,27 +1863,40 @@ public:
 #endif
             playa->SetAimFlag(front);
 
+            const bool isThirdPersonRPG = (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER);
+
             playa->m_fFPSMoveHeading = height;
-            playa->m_fFPSMoveHeading = clamp(playa->m_fFPSMoveHeading, -DegToRad(45.0f), DegToRad(45.0f));
+            if (isThirdPersonRPG) {
+                playa->m_fFPSMoveHeading = clamp(playa->m_fFPSMoveHeading, -DegToRad(68.0f), DegToRad(45.0f));
+            }
+            else {
+                playa->m_fFPSMoveHeading = clamp(playa->m_fFPSMoveHeading, -DegToRad(45.0f), DegToRad(45.0f));
+            }
 
             if (settings.storiesPointingArm && info->m_bCanAimWithArm)
                 playa->m_fFPSMoveHeading -= DegToRad(8.0f);
-
-            const bool isThirdPersonRPG = (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER);
 
             float torsoPitch = 0.0f;
             if (!info->m_bCanAimWithArm || playa->bIsDucking) {
                 torsoPitch = playa->m_fFPSMoveHeading;
             }
             if (isThirdPersonRPG) {
-                torsoPitch = clamp(torsoPitch + rpgRecoilPitch, -DegToRad(50.0f), DegToRad(55.0f));
+                torsoPitch = clamp(torsoPitch - DegToRad(6.0f) - rpgRecoilPitch, -DegToRad(70.0f), DegToRad(55.0f));
             }
 
             if (!settings.moveWhileAiming && playa->m_vecMoveSpeed.Magnitude() < 0.01f)
                 forceRealMoveAnim = true;
 
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sHead, playa->m_PedIK.m_sHead.m_fYaw, 0.0f, playa->m_PedIK.ms_headInfo);
-            playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, torsoPitch, playa->m_PedIK.ms_torsoInfo);
+            if (isThirdPersonRPG) {
+                LimbMovementInfo rpgTorsoInfo = playa->m_PedIK.ms_torsoInfo;
+                rpgTorsoInfo.minPitch = -DegToRad(70.0f);
+                rpgTorsoInfo.maxPitch = DegToRad(55.0f);
+                playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, torsoPitch, rpgTorsoInfo);
+            }
+            else {
+                playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, torsoPitch, playa->m_PedIK.ms_torsoInfo);
+            }
             playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sLowerArm, 0.0f, playa->m_fFPSMoveHeading, playa->m_PedIK.ms_lowerArmInfo);
 
 #ifdef GTA3
@@ -1883,7 +1911,7 @@ public:
 #endif
             bool point = true;
 
-            if (anim && anim->m_fCurrentTime < animLoopEnd) {
+            if (anim && playa->m_ePedState == PEDSTATE_ATTACK && anim->m_fCurrentTime < animLoopEnd) {
                 point = false;
             }
 
@@ -1900,10 +1928,10 @@ public:
             if (settings.moveWhileAiming && !playa->bIsDucking && anim)
                 StripLowerBodyNodes(playa, anim);
 
-#ifdef GTA3
-            if (isThirdPersonRPG && pad->GetWeapon())
+            if (isThirdPersonRPG && !pad->DisablePlayerControls && currentWeapon.HasWeaponAmmoToBeUsed() &&
+                (pad->GetWeapon() || (pad->Mode == 4 && pad->NewState.RightShoulder2 > 0))) {
                 FireThirdPersonRPG(playa);
-#endif
+            }
 
             if (point) {
                 if (playa->m_ePedState != PEDSTATE_AIMGUN) {
@@ -1996,7 +2024,7 @@ public:
             restoreAimCam();
 
             if (settings.thirdPersonRPG && weaponType == WEAPONTYPE_ROCKETLAUNCHER && rpgRecoilPitch > 0.001f) {
-                playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, rpgRecoilPitch, playa->m_PedIK.ms_torsoInfo);
+                playa->m_PedIK.MoveLimb(playa->m_PedIK.m_sTorso, 0.0f, -rpgRecoilPitch, playa->m_PedIK.ms_torsoInfo);
             }
         }
 
